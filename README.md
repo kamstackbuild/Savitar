@@ -6,22 +6,16 @@
 
 A lightning-fast, open-source desktop media downloader built for power users, content creators, and archivists. Paste any video link, extract pristine 4K/8K 60fps streams, download entire channel catalogs, convert high-fidelity audio, and bypass throttling — with zero ads, zero telemetry, and no account required.
 
-[![Release](https://img.shields.io/badge/Latest%20Release-v1.0.0-10b981?style=for-the-badge&logo=github)](https://github.com/kamstackbuild/Savitar-Desktop/releases/latest)
-[![Downloads](https://img.shields.io/badge/Downloads-Official%20v1.0.0-3b82f6?style=for-the-badge&logo=windows11)](https://github.com/kamstackbuild/Savitar-Desktop/releases/latest)
-[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%26%2011-0078D4?logo=windows11&logoColor=white&style=for-the-badge)](https://github.com/kamstackbuild/Savitar-Desktop/releases/latest)
+[![Release](https://img.shields.io/badge/Latest%20Release-v1.1.0-10b981?style=for-the-badge&logo=github)](https://github.com/kamstackbuild/Savitar/releases/latest)
+[![Downloads](https://img.shields.io/badge/Downloads-Official%20v1.1.0-3b82f6?style=for-the-badge&logo=windows11)](https://github.com/kamstackbuild/Savitar/releases/latest)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%26%2011-0078D4?logo=windows11&logoColor=white&style=for-the-badge)](https://github.com/kamstackbuild/Savitar/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)](LICENSE)
 
-<br/><br/>
+<br/>
 
-<a href="https://github.com/kamstackbuild/Savitar-Desktop/releases/latest">
-  <img src="static/logo.png" width="96" height="96" alt="Savitar Logo" />
-</a>
+[**⬇️ Download Savitar v1.1.0 for Windows (64-bit Installer)**](https://github.com/kamstackbuild/Savitar/releases/latest/download/Savitar-Setup-v1.1.0.exe)
 
-<br/><br/>
-
-[**⬇️ Download Savitar v1.0.0 for Windows (64-bit Installer)**](https://github.com/kamstackbuild/Savitar-Desktop/releases/latest/download/Savitar-Setup-v1.0.0.exe)
-
-<sub>Windows 10/11 x64 · 100% Offline Standalone Installer · No internet needed during setup</sub>
+<sub>394.9 MB · Windows 10/11 x64 · 100% Offline Installer · No internet needed during setup</sub>
 
 <br/><br/>
 
@@ -68,16 +62,16 @@ For social platforms, Savitar maintains dedicated **gateway adapters** that extr
 
 ### 📦 100% Offline Standalone Installer
 
-Unlike tools that ship a 5 MB online stub and silently fail on restricted networks, Savitar's installer bundles everything:
+Unlike tools that ship a 5 MB online stub and silently fail on restricted networks, Savitar's **394.9 MB installer** bundles everything:
 
 | Bundled Component | Version | Purpose |
 | :--- | :--- | :--- |
 | Microsoft Edge WebView2 Evergreen Runtime | Latest | Native Windows UI rendering engine |
 | Visual C++ Redistributable (x64) | 14.x | Core runtime dependency |
-| yt-dlp | Latest | 1500+ site extraction engine |
+| yt-dlp | 2026.11.23 | 1500+ site extraction engine |
 | aria2c | 1.37.0 | Multi-threaded download accelerator |
 | FFmpeg | 7.x | Audio/video muxing & conversion |
-| QuickJS (qjs.exe) | 2024-01 | Sandboxed JS challenge solver |
+| QuickJS (qjs.exe) | v0.18.0 | Sandboxed JS challenge solver |
 
 Install on a fresh, air-gapped Windows machine with **zero internet required during setup**.
 
@@ -209,7 +203,7 @@ Savitar supports **1500+ websites** through its yt-dlp engine, with optimized na
 | :--- | :---: | :---: | :---: |
 | **Download Speed** | **16-Thread Turbo** (80+ MB/s on fiber) | Single stream (1–5 MB/s) | Capped (1–2 MB/s) |
 | **Max Resolution** | **8K / 4K 60fps HDR** | 4K (often throttled) | 720p – 1080p |
-| **Offline Install** | **✅ 100% Bundled** | ❌ Requires manual deps | N/A |
+| **Offline Install** | **✅ 100% Bundled (350 MB)** | ❌ Requires manual deps | N/A |
 | **Anti-Throttle** | **✅ QuickJS Sandbox** | ❌ Throttled to 50 KB/s | ❌ Breaks on changes |
 | **TikTok Watermark** | **✅ Clean Original HD** | ⚠️ Often watermarked | ❌ Popup-infested |
 | **Playlist Batch** | **✅ 400+ Videos 1-Click** | ⚠️ Complex CLI | ❌ Paywalled |
@@ -228,13 +222,13 @@ Savitar supports **1500+ websites** through its yt-dlp engine, with optimized na
 
 | Asset | Platform | Arch | Size | SHA-256 |
 | :--- | :--- | :--- | :--- | :--- |
-| [**`Savitar-Setup-v1.0.0.exe`**](https://github.com/kamstackbuild/Savitar-Desktop/releases/latest/download/Savitar-Setup-v1.0.0.exe) | Windows 10/11 | x64 | 387.3 MB | `127cc2baa53d983c760aadc84099955d60b502ad6fcf2158b0d235c6f2faeae6` |
+| [**`Savitar-Setup-v1.1.0.exe`**](https://github.com/kamstackbuild/Savitar/releases/latest/download/Savitar-Setup-v1.1.0.exe) | Windows 10/11 | x64 | 394.9 MB | `B3A85625...B346E` |
 
 <details>
 <summary><b>Full SHA-256 Checksum</b></summary>
 
 ```text
-127cc2baa53d983c760aadc84099955d60b502ad6fcf2158b0d235c6f2faeae6
+B3A85625B6881047281FF7B79B3E6FA60FB4F5EF80AEF77F247B5A9FB91B346E
 ```
 
 </details>
@@ -242,7 +236,7 @@ Savitar supports **1500+ websites** through its yt-dlp engine, with optimized na
 ### Quick Start (3 Steps)
 
 ```
-1️⃣  Download → Savitar-Setup-v1.0.0.exe from GitHub Releases
+1️⃣  Download → Savitar-Setup-v1.1.0.exe from GitHub Releases
 2️⃣  Install  → Double-click the installer (runs 100% offline)
 3️⃣  Launch   → Open Savitar from Desktop or Start Menu, paste a link
 ```
@@ -250,7 +244,7 @@ Savitar supports **1500+ websites** through its yt-dlp engine, with optimized na
 ### 🛡️ Verify Integrity
 
 ```powershell
-Get-FileHash -Path "Savitar-Setup-v1.0.0.exe" -Algorithm SHA256
+Get-FileHash -Path "Savitar-Setup-v1.1.0.exe" -Algorithm SHA256
 ```
 
 Compare the output with the checksum above. If they match, your file is authentic and untampered.
@@ -262,13 +256,13 @@ Compare the output with the checksum above. If they match, your file is authenti
 <details>
 <summary><b>Is Savitar safe to use? Will it install adware?</b></summary>
 <br/>
-Savitar contains zero ads, zero telemetry, zero bundled toolbars, and zero browser extensions. The installer is clean, and every release includes a SHA-256 checksum for verification. The source code is open for inspection.
+Savitar contains zero ads, zero telemetry, zero bundled toolbars, and zero browser extensions. The installer is signed, and every release includes a SHA-256 checksum for verification. The source code is open for inspection.
 </details>
 
 <details>
-<summary><b>Why is the installer standalone?</b></summary>
+<summary><b>Why is the installer 394.9 MB?</b></summary>
 <br/>
-Savitar bundles everything for a true offline install: Microsoft Edge WebView2 Runtime, yt-dlp, aria2c, FFmpeg, QuickJS, Visual C++ runtime, and the application itself. This means it works on fresh Windows machines without downloading anything during setup.
+Savitar bundles everything for a true offline install: Microsoft Edge WebView2 Runtime (~160 MB), yt-dlp, aria2c, FFmpeg, QuickJS, Visual C++ runtime, and the application itself. This means it works on fresh Windows machines without downloading anything during setup.
 </details>
 
 <details>
@@ -314,8 +308,8 @@ Savitar checks for updates automatically via GitHub Releases. When a new version
 
 We welcome bug reports, feature requests, and community feedback! See our [Contributing Guide](CONTRIBUTING.md) for details.
 
-- [Report a Bug](https://github.com/kamstackbuild/Savitar-Desktop/issues/new?template=bug_report.md)
-- [Request a Feature](https://github.com/kamstackbuild/Savitar-Desktop/issues/new?template=feature_request.md)
+- [Report a Bug](https://github.com/kamstackbuild/Savitar/issues/new?template=bug_report.md)
+- [Request a Feature](https://github.com/kamstackbuild/Savitar/issues/new?template=feature_request.md)
 - [Security Policy](SECURITY.md)
 
 ---
@@ -328,7 +322,7 @@ Savitar Desktop is released under the [MIT License](LICENSE). Free to use, modif
 
 <div align="center">
   <br/>
-  <sub>Engineered with precision by <b>KamStackBuild</b>. Built for speed, privacy, and fidelity.</sub>
+  <sub>Engineered with precision by <b>KamStackBuilds</b>. Built for speed, privacy, and fidelity.</sub>
   <br/>
   <sub>If Savitar saves you time, consider giving it a ⭐ on GitHub — it helps others discover the project.</sub>
 </div>

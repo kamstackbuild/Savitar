@@ -1,4 +1,4 @@
-﻿"""Centralized robust clipboard reader for Savitar.
+"""Centralized robust clipboard reader for Savitar.
 
 Provides multi-layer fallback clipboard text reading on Windows:
   Layer 1: Native Win32 API via ctypes with retry loop and proper Unicode extraction.
@@ -140,3 +140,85 @@ def get_clipboard_text(post_hotkey_delay: bool = False) -> str:
         logger.debug(f"PowerShell Get-Clipboard failed: {exc}")
 
     return ""
+
+
+def set_clipboard_text(text: str) -> bool:
+    """Write plain Unicode text to the Windows clipboard with PowerShell fallback."""
+    if sys.platform != "win32" or text is None:
+        return False
+
+    value = str(text)
+
+    # ── Layer 1: Win32 native CF_UNICODETEXT ─────────────────────────────────
+    try:
+        import ctypes
+        import ctypes.wintypes as wintypes
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+
+        user32.OpenClipboard.argtypes = [wintypes.HWND]
+        user32.OpenClipboard.restype = wintypes.BOOL
+        user32.CloseClipboard.argtypes = []
+        user32.CloseClipboard.restype = wintypes.BOOL
+        user32.EmptyClipboard.argtypes = []
+        user32.EmptyClipboard.restype = wintypes.BOOL
+        user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+        user32.SetClipboardData.restype = wintypes.HANDLE
+
+        kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+        kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalUnlock.restype = wintypes.BOOL
+        kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalFree.restype = wintypes.HGLOBAL
+
+        GMEM_MOVEABLE = 0x0002
+        CF_UNICODETEXT = 13
+
+        encoded = (value + "\x00").encode("utf-16-le")
+        opened = False
+        for _ in range(15):
+            if user32.OpenClipboard(None):
+                opened = True
+                break
+            time.sleep(0.03)
+
+        if opened:
+            h_mem = None
+            transferred = False
+            try:
+                user32.EmptyClipboard()
+                h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(encoded))
+                if h_mem:
+                    ptr = kernel32.GlobalLock(h_mem)
+                    if ptr:
+                        try:
+                            ctypes.memmove(ptr, encoded, len(encoded))
+                        finally:
+                            kernel32.GlobalUnlock(h_mem)
+                        if user32.SetClipboardData(CF_UNICODETEXT, h_mem):
+                            transferred = True
+                            return True
+            finally:
+                if h_mem and not transferred:
+                    kernel32.GlobalFree(h_mem)
+                user32.CloseClipboard()
+    except Exception as exc:
+        logger.debug(f"Win32 clipboard write failed: {exc}")
+
+    # ── Layer 2: clip.exe UTF-16 stdin fallback ──────────────────────────────
+    try:
+        res = subprocess.run(
+            ["clip.exe"],
+            input=value.encode("utf-16-le"),
+            capture_output=True,
+            timeout=3,
+            creationflags=0x08000000,  # CREATE_NO_WINDOW
+        )
+        return res.returncode == 0
+    except Exception as exc:
+        logger.debug(f"clip.exe write failed: {exc}")
+        return False

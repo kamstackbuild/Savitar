@@ -73,17 +73,23 @@ def _activate_existing_window_win32() -> bool:
     return False
 
 
-def _send_ipc_show_signal(port: int = IPC_PORT) -> bool:
-    """Send 'SHOW' activation command to primary instance's IPC listener."""
+def _send_ipc_command(cmd: str = "SHOW", port: int = IPC_PORT) -> bool:
+    """Send command to primary instance's IPC listener."""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.settimeout(1.5)
             s.connect(("127.0.0.1", port))
-            s.sendall(b"SHOW\n")
+            msg = cmd if cmd.endswith("\n") else (cmd + "\n")
+            s.sendall(msg.encode("utf-8", errors="ignore"))
             return True
     except Exception as exc:
         logger.debug(f"IPC signal failed: {exc}")
         return False
+
+
+def _send_ipc_show_signal(port: int = IPC_PORT) -> bool:
+    """Send 'SHOW' activation command to primary instance's IPC listener."""
+    return _send_ipc_command("SHOW", port=port)
 
 
 class SingleInstance:
@@ -92,10 +98,12 @@ class SingleInstance:
     def __init__(
         self,
         on_show: Optional[Callable[[], None]] = None,
+        on_download: Optional[Callable[[str], None]] = None,
         mutex_name: Optional[str] = None,
         ipc_port: Optional[int] = None,
     ):
         self.on_show = on_show
+        self.on_download = on_download
         self.mutex_name = mutex_name or MUTEX_NAME
         self.ipc_port = ipc_port or IPC_PORT
         self.mutex_handle = None
@@ -103,11 +111,12 @@ class SingleInstance:
         self._ipc_thread: Optional[threading.Thread] = None
         self._is_primary = False
 
-    def acquire(self) -> bool:
+    def acquire(self, launch_cmd: Optional[str] = None) -> bool:
         """Attempt to acquire single-instance lock.
 
         Returns True if this is the primary instance, False if another instance is already running.
         """
+        signal_cmd = launch_cmd or "SHOW"
         if sys.platform == "win32":
             import ctypes
             kernel32 = ctypes.windll.kernel32
@@ -118,8 +127,8 @@ class SingleInstance:
 
             if last_err == ERROR_ALREADY_EXISTS or not self.mutex_handle:
                 # Another instance is already active
-                logger.info("Existing Savitar instance detected. Signaling existing instance...")
-                _send_ipc_show_signal(self.ipc_port)
+                logger.info(f"Existing Savitar instance detected. Signaling: {signal_cmd}...")
+                _send_ipc_command(signal_cmd, self.ipc_port)
                 _activate_existing_window_win32()
                 return False
 
@@ -130,8 +139,8 @@ class SingleInstance:
             return True
         except OSError:
             # Port in use or socket error: signal existing instance
-            logger.info("IPC port in use. Signaling existing instance...")
-            _send_ipc_show_signal(self.ipc_port)
+            logger.info(f"IPC port in use. Signaling: {signal_cmd}...")
+            _send_ipc_command(signal_cmd, self.ipc_port)
             _activate_existing_window_win32()
             return False
 
@@ -158,8 +167,21 @@ class SingleInstance:
                 try:
                     with conn:
                         conn.settimeout(1.0)
-                        data = conn.recv(64)
-                        if b"SHOW" in data:
+                        data = conn.recv(2048)
+                        text = data.decode("utf-8", errors="ignore").strip()
+                        if text.startswith("DOWNLOAD:"):
+                            target_url = text[len("DOWNLOAD:"):].strip()
+                            if self.on_download and target_url:
+                                try:
+                                    self.on_download(target_url)
+                                except Exception as e:
+                                    logger.debug(f"Error calling on_download: {e}")
+                            if self.on_show:
+                                try:
+                                    self.on_show()
+                                except Exception as e:
+                                    logger.debug(f"Error calling on_show: {e}")
+                        elif "SHOW" in text:
                             if self.on_show:
                                 try:
                                     self.on_show()
@@ -174,6 +196,10 @@ class SingleInstance:
     def set_on_show(self, on_show: Callable[[], None]):
         """Update the callback to trigger when a duplicate launch occurs."""
         self.on_show = on_show
+
+    def set_on_download(self, on_download: Callable[[str], None]):
+        """Update the callback to trigger when a download URL is signaled."""
+        self.on_download = on_download
 
     def release(self):
         """Release mutex and close IPC listener."""

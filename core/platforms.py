@@ -84,8 +84,9 @@ PLATFORMS: tuple[Platform, ...] = (
         enabled=True,
         cdn_referer="https://www.youtube.com/",
         # Allow yt-dlp to negotiate default player clients (with JS runtime support)
-        # while skipping redundant translated subtitle extraction and comments for speed.
-        extractor_args="youtube:skip=translated_subs,comments",
+        # while skipping tv_samsung (which triggers 3s ad sleep), redundant HLS manifests,
+        # translated subtitle extraction, and comments for blazing-fast extraction & start.
+        extractor_args="youtube:player_client=default,-tv_samsung;skip=translated_subs,comments,hls",
     ),
 )
 
@@ -135,9 +136,12 @@ def is_shortener(host: str | None) -> bool:
 
 def cdn_referer_for_host(media_host: str | None) -> str:
     platform = find_platform(media_host)
-    if platform is None:
-        return ""
-    return platform.cdn_referer
+    if platform is not None and platform.cdn_referer:
+        return platform.cdn_referer
+    h = _norm_host(media_host)
+    if h:
+        return f"https://{h}/"
+    return ""
 
 
 def slug_for_host(host: str | None) -> str:

@@ -25,8 +25,8 @@ _MESSAGES: dict[ErrorCode, str] = {
     # engine just could not read this page. Saying "not supported" here sent
     # people looking for another app when an engine update was the fix.
     ErrorCode.EXTRACTOR_FAILED: "The engine couldn't read this post. Open Settings → Engine and update yt-dlp, then try again — sites change often and the newest engine usually fixes it.",
-    ErrorCode.PRIVATE_OR_LOGIN_REQUIRED: "This video is private or age-restricted. Go to Settings → Privacy & Cookies, import your signed-in cookies.txt file or select your browser (e.g. Firefox), and try again. For Instagram, you can also try the SaveVid button below.",
-    ErrorCode.NOT_FOUND_OR_DELETED: "This video was not found. It may have been deleted.",
+    ErrorCode.PRIVATE_OR_LOGIN_REQUIRED: "This post or video is private or age-restricted. Go to Settings → Privacy & Cookies, import your signed-in cookies.txt file or select your browser (e.g. Firefox), and try again. For Instagram, you can also try the SaveVid button below.",
+    ErrorCode.NOT_FOUND_OR_DELETED: "This media was not found. It may have been deleted.",
     ErrorCode.TEMPORARY_FAILURE: "Something went wrong. Please try again in a moment.",
 }
 
@@ -65,6 +65,9 @@ _PRIVATE_PATTERNS = (
     "age-restricted",
     "confirm your age",
     "use --cookies",
+    "failed to decrypt with dpapi",
+    "could not copy chrome cookie database",
+    "app-bound encryption",
 )
 _NOT_FOUND_PATTERNS = (
     "video unavailable",
@@ -72,7 +75,12 @@ _NOT_FOUND_PATTERNS = (
     "has been deleted",
     "no longer available",
     "not found",
-    "404",
+    " 404 ",
+    " 404:",
+    ": 404",
+    "error 404",
+    "status 404",
+    "http error 404",
     "does not exist",
     "content isn't available",
     "content is no longer available",
@@ -127,6 +135,16 @@ def classify_stderr(stderr: str | None) -> tuple[ErrorCode, str]:
     and only that code invites a client retry (rule 22).
     """
     text = (stderr or "").lower()
+    if "failed to decrypt with dpapi" in text or "app-bound encryption" in text:
+        return (
+            ErrorCode.PRIVATE_OR_LOGIN_REQUIRED,
+            "Google Chrome on Windows uses App-Bound Encryption which blocks direct cookie reading. In Settings → Privacy & Cookies, import a cookies.txt file or use Mozilla Firefox.",
+        )
+    if "could not copy chrome cookie database" in text:
+        return (
+            ErrorCode.PRIVATE_OR_LOGIN_REQUIRED,
+            "The browser's cookie database is locked while it is open. Close the browser, import a cookies.txt file, or use Firefox in Settings.",
+        )
     if _matches(text, _PRIVATE_PATTERNS):
         code = ErrorCode.PRIVATE_OR_LOGIN_REQUIRED
     elif _matches(text, _NOT_FOUND_PATTERNS):

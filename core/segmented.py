@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -61,8 +62,19 @@ class DownloadMetadata:
     def save(self, meta_path: str) -> None:
         try:
             tmp_path = meta_path + ".tmp"
+            clean_segments = [
+                asdict(s) if hasattr(s, "__dataclass_fields__") else (s.copy() if isinstance(s, dict) else {})
+                for s in self.segments
+            ]
+            payload = {
+                "url": self.url,
+                "total_bytes": self.total_bytes,
+                "etag": self.etag,
+                "last_modified": self.last_modified,
+                "segments": clean_segments,
+            }
             with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(asdict(self), f, indent=2)
+                json.dump(payload, f, indent=2)
             if os.path.exists(meta_path):
                 try:
                     os.replace(tmp_path, meta_path)
@@ -100,6 +112,7 @@ class SegmentedDownloader:
         on_progress: Optional[Callable[[int, int, float, int], None]] = None,
         is_cancelled: Optional[Callable[[], bool]] = None,
         is_paused: Optional[Callable[[], bool]] = None,
+        temp_dir: Optional[str] = None,
     ):
         self.url = url
         self.dest_path = dest_path
@@ -109,9 +122,16 @@ class SegmentedDownloader:
         self.on_progress = on_progress
         self.is_cancelled = is_cancelled or (lambda: False)
         self.is_paused = is_paused or (lambda: False)
+        self.temp_dir = temp_dir
 
-        self.part_path = dest_path + ".part"
-        self.meta_path = dest_path + ".part.meta.json"
+        if temp_dir:
+            os.makedirs(temp_dir, exist_ok=True)
+            base_name = os.path.basename(dest_path)
+            self.part_path = os.path.join(temp_dir, base_name + ".part")
+            self.meta_path = os.path.join(temp_dir, base_name + ".part.meta.json")
+        else:
+            self.part_path = dest_path + ".part"
+            self.meta_path = dest_path + ".part.meta.json"
 
         self.total_bytes: int = 0
         self.downloaded_bytes: int = 0
@@ -128,6 +148,7 @@ class SegmentedDownloader:
         self._last_downloaded_bytes = 0
         self._current_speed_bps = 0.0
         self._speed_samples: List[float] = []
+        self._active_segments: List[SegmentState] = []
 
     async def probe(self, client: httpx.AsyncClient) -> tuple[bool, int, str, str]:
         """Probe the server to determine range support, Content-Length, ETag, and Last-Modified."""
@@ -140,14 +161,15 @@ class SegmentedDownloader:
         etag = ""
         last_modified = ""
 
-        # Strategy 1: HEAD request
+        # Strategy 1: Single-roundtrip Range: bytes=0-0 GET probe (fastest path for CDNs)
         try:
-            resp = await client.head(self.url, headers=probe_headers, follow_redirects=True, timeout=15.0)
-            if resp.status_code in (200, 206):
-                etag = resp.headers.get("etag", "").strip('"')
-                last_modified = resp.headers.get("last-modified", "")
-                cr = resp.headers.get("content-range")
-                if cr and "/" in cr:
+            test_headers = probe_headers.copy()
+            test_headers["Range"] = "bytes=0-0"
+            resp = await client.get(self.url, headers=test_headers, follow_redirects=True, timeout=15.0)
+            if resp.status_code == 206:
+                supports_range = True
+                cr = resp.headers.get("content-range", "")
+                if "/" in cr:
                     try:
                         total_bytes = int(cr.split("/")[-1])
                     except (ValueError, TypeError):
@@ -157,36 +179,45 @@ class SegmentedDownloader:
                         total_bytes = int(resp.headers.get("content-length", 0))
                     except (ValueError, TypeError):
                         total_bytes = 0
-
+                etag = resp.headers.get("etag", "").strip('"')
+                last_modified = resp.headers.get("last-modified", "")
+            elif resp.status_code == 200:
+                etag = resp.headers.get("etag", "").strip('"')
+                last_modified = resp.headers.get("last-modified", "")
                 accept_ranges = resp.headers.get("accept-ranges", "").lower()
+                try:
+                    total_bytes = int(resp.headers.get("content-length", 0))
+                except (ValueError, TypeError):
+                    total_bytes = 0
                 if "bytes" in accept_ranges and total_bytes > 0:
                     supports_range = True
         except Exception as e:
-            logger.debug(f"HEAD probe failed for {self.url}: {e}")
+            logger.debug(f"Range probe GET failed for {self.url}: {e}")
 
-        # Strategy 2: If HEAD didn't confirm ranges or returned 0 length, try Range: bytes=0-0 GET probe
+        # Strategy 2: Fallback HEAD probe if Range GET returned 405/501 or lacked size/range info
         if not supports_range or total_bytes <= 0:
             try:
-                test_headers = probe_headers.copy()
-                test_headers["Range"] = "bytes=0-0"
-                resp = await client.get(self.url, headers=test_headers, follow_redirects=True, timeout=15.0)
-                if resp.status_code == 206:
-                    supports_range = True
-                    cr = resp.headers.get("content-range", "")
-                    if "/" in cr:
+                resp = await client.head(self.url, headers=probe_headers, follow_redirects=True, timeout=15.0)
+                if resp.status_code in (200, 206):
+                    etag = etag or resp.headers.get("etag", "").strip('"')
+                    last_modified = last_modified or resp.headers.get("last-modified", "")
+                    cr = resp.headers.get("content-range")
+                    if cr and "/" in cr and not total_bytes:
                         try:
                             total_bytes = int(cr.split("/")[-1])
                         except (ValueError, TypeError):
                             pass
-                    etag = etag or resp.headers.get("etag", "").strip('"')
-                    last_modified = last_modified or resp.headers.get("last-modified", "")
-                elif resp.status_code == 200 and not total_bytes:
-                    try:
-                        total_bytes = int(resp.headers.get("content-length", 0))
-                    except (ValueError, TypeError):
-                        total_bytes = 0
+                    if not total_bytes:
+                        try:
+                            total_bytes = int(resp.headers.get("content-length", 0))
+                        except (ValueError, TypeError):
+                            total_bytes = 0
+
+                    accept_ranges = resp.headers.get("accept-ranges", "").lower()
+                    if "bytes" in accept_ranges and total_bytes > 0:
+                        supports_range = True
             except Exception as e:
-                logger.debug(f"Range probe GET failed for {self.url}: {e}")
+                logger.debug(f"HEAD probe failed for {self.url}: {e}")
 
         return supports_range, total_bytes, etag, last_modified
 
@@ -309,7 +340,7 @@ class SegmentedDownloader:
 
                     async for chunk in resp.aiter_bytes(chunk_size=DEFAULT_CHUNK_SIZE):
                         if self.is_cancelled() or self.is_paused():
-                            meta.segments = [asdict(s) for s in meta.segments]
+                            meta.segments = list(self._active_segments or [segment])
                             meta.save(self.meta_path)
                             return False
 
@@ -328,7 +359,7 @@ class SegmentedDownloader:
                         self.downloaded_bytes += chunk_len
                         self._report_progress()
 
-                    if segment.current_offset > segment.end_byte:
+                    if segment.remaining_bytes <= 0 or segment.current_offset > segment.end_byte:
                         segment.done = True
                         return True
 
@@ -340,6 +371,8 @@ class SegmentedDownloader:
                     return False
                 await asyncio.sleep(min(4.0, 0.5 * (2 ** retries)))
 
+        if segment.remaining_bytes <= 0:
+            segment.done = True
         return segment.done
 
     async def _download_single_stream(
@@ -490,12 +523,13 @@ class SegmentedDownloader:
 
                 # Step 5: Execute segmented download if supported
                 if self.supports_range and segments and len(segments) > 1:
+                    self._active_segments = segments
                     meta = DownloadMetadata(
                         url=self.url,
                         total_bytes=self.total_bytes,
                         etag=self.etag,
                         last_modified=self.last_modified,
-                        segments=[asdict(s) for s in segments],
+                        segments=list(segments),
                     )
                     meta.save(self.meta_path)
 
@@ -513,7 +547,7 @@ class SegmentedDownloader:
                         return False
 
                     if self.is_paused():
-                        meta.segments = [asdict(s) for s in segments]
+                        meta.segments = list(segments)
                         meta.save(self.meta_path)
                         return False
 
@@ -563,20 +597,50 @@ class SegmentedDownloader:
             except OSError:
                 pass
 
-        # Atomically rename .part to final file
+        # Atomically move .part to final file (instant rename on same drive; safe staged copy across drives)
         if os.path.isfile(self.part_path):
+            dest_dir = os.path.dirname(os.path.abspath(self.dest_path))
+            if dest_dir:
+                os.makedirs(dest_dir, exist_ok=True)
             if os.path.exists(self.dest_path):
                 try:
                     os.remove(self.dest_path)
                 except OSError:
                     pass
-            os.rename(self.part_path, self.dest_path)
+            try:
+                os.replace(self.part_path, self.dest_path)
+            except OSError:
+                tmp_target = self.dest_path + ".savitar_moving"
+                try:
+                    shutil.copy2(self.part_path, tmp_target)
+                    os.replace(tmp_target, self.dest_path)
+                    try:
+                        os.remove(self.part_path)
+                    except OSError:
+                        pass
+                except Exception:
+                    if os.path.isfile(tmp_target):
+                        try:
+                            os.remove(tmp_target)
+                        except OSError:
+                            pass
+                    raise
 
         if os.path.isfile(self.dest_path):
             self.downloaded_bytes = os.path.getsize(self.dest_path)
             if self.total_bytes <= 0:
                 self.total_bytes = self.downloaded_bytes
             self._report_progress(force=True)
+
+        self._remove_empty_temp_dir()
+
+    def _remove_empty_temp_dir(self) -> None:
+        if self.temp_dir and os.path.isdir(self.temp_dir):
+            try:
+                if not any(os.scandir(self.temp_dir)):
+                    os.rmdir(self.temp_dir)
+            except OSError:
+                pass
 
     def _cleanup(self) -> None:
         """Remove .part and metadata files on explicit user cancellation."""
@@ -591,3 +655,4 @@ class SegmentedDownloader:
                     os.remove(path)
                 except OSError:
                     pass
+        self._remove_empty_temp_dir()

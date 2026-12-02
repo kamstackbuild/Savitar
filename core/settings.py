@@ -61,9 +61,9 @@ class AppSettings:
     window_width: int = 900
     window_height: int = 680
     github_repo: str = 'kamstackbuild/Savitar'
-    app_version: str = '1.0.0'
+    app_version: str = '1.1.0'
     quick_download_shortcut: bool = True
-    preferred_quality: str = 'max'  # 'max' | 'best' | '1080p' | '720p' | '480p' | '360p' | 'audio'
+    preferred_quality: str = '1080p'  # '1080p' | 'max' | 'best' | '720p' | '480p' | '360p' | 'audio'
     speed_limit_kbps: int = 0  # 0 = unlimited, > 0 = maximum speed in KB/s
     max_concurrent_downloads: int = 5  # 1 to 10 simultaneous downloads
     start_with_windows: bool = True
@@ -80,31 +80,24 @@ class AppSettings:
             except Exception:
                 pass
         else:
-            # First launch: ensure defaults and sync with registry
+            # First launch defaults (Registry Run key is only modified when user explicitly toggles in Settings or Installer)
             settings.start_with_windows = True
             settings.quick_download_shortcut = True
-            settings.preferred_quality = 'max'
-            try:
-                from core.autostart import set_autostart
-                set_autostart(True)
-            except Exception:
-                pass
-
-        # Sync registry if start_with_windows is enabled
-        try:
-            from core.autostart import is_run_key_present, set_autostart
-            if settings.start_with_windows and not is_run_key_present():
-                set_autostart(True)
-            elif not settings.start_with_windows and is_run_key_present():
-                set_autostart(False)
-        except Exception:
-            pass
+            settings.preferred_quality = '1080p'
         return settings
 
     def save(self) -> None:
         d = _settings_dir()
         d.mkdir(parents=True, exist_ok=True)
-        _settings_path().write_text(json.dumps(asdict(self), indent=2), 'utf-8')
+        target = _settings_path()
+        tmp_path = target.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(asdict(self), indent=2), "utf-8")
+        try:
+            os.replace(tmp_path, target)
+        except OSError:
+            if target.exists():
+                target.unlink()
+            os.replace(tmp_path, target)
 
     def to_dict(self) -> dict:
         return asdict(self)

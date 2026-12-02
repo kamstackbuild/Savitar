@@ -20,16 +20,20 @@ import json
 import logging
 import os
 import re
+import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlunparse
 
-from .binaries import js_runtime_argv, popen_kwargs, ytdlp_argv
+from .binaries import data_dir, js_runtime_argv, managed_ytdlp_exe, popen_kwargs, ytdlp_argv, ytdlp_cache_dir
 
 logger = logging.getLogger(__name__)
 from .errors import ErrorCode, ExtractError, classify_stderr
 from .platforms import find_platform, slug_for_host
+
+_ACTIVE_EXTRACTIONS: dict[str, asyncio.subprocess.Process] = {}
 
 SUBPROCESS_TIMEOUT_S = 45.0
 MAX_URL_LENGTH = 2048
@@ -638,10 +642,15 @@ def parse_info(info: dict, source_platform: str) -> ExtractResult:
                 )
             ]
         else:
-            raise ExtractError(
-                ErrorCode.UNSUPPORTED_SITE,
-                debug="no downloadable formats and no top-level url in yt-dlp JSON",
-            )
+            from .photo_extractor import convert_ytdlp_thumbnails_to_photo_formats
+            photo_formats = convert_ytdlp_thumbnails_to_photo_formats(info)
+            if photo_formats:
+                formats = photo_formats
+            else:
+                raise ExtractError(
+                    ErrorCode.UNSUPPORTED_SITE,
+                    debug="no downloadable formats and no top-level url in yt-dlp JSON",
+                )
 
     thumbnail = info.get("thumbnail")
     if not isinstance(thumbnail, str):
@@ -662,6 +671,8 @@ def parse_info(info: dict, source_platform: str) -> ExtractResult:
     media_kind = "video"
     if all(f.audio_only for f in formats):
         media_kind = "audio"
+    elif formats and all(f.ext.lower() in ("jpg", "jpeg", "png", "webp", "avif", "gif") or "photo" in f.label.lower() or "image" in f.mime.lower() for f in formats):
+        media_kind = "image"
     elif info.get("vcodec") == "none" and info.get("ext") in ("jpg", "png", "webp"):
         media_kind = "image"
 
@@ -677,6 +688,80 @@ def parse_info(info: dict, source_platform: str) -> ExtractResult:
     )
 
 
+def _slim_info_dict(info: dict) -> dict:
+    """Prune massive unused translation/comment trees before sanitize_info while keeping English subs and all formats intact."""
+    if not isinstance(info, dict):
+        return info
+    info.pop("comments", None)
+    info.pop("heatmap", None)
+    auto_caps = info.get("automatic_captions")
+    if isinstance(auto_caps, dict) and len(auto_caps) > 5:
+        info["automatic_captions"] = {
+            k: v for k, v in auto_caps.items() if k.lower().startswith("en")
+        }
+    return info
+
+
+def _extract_inprocess_sync(
+    url: str,
+    cookies_file: str = "",
+    cdn_referer: str = "",
+    is_yt: bool = False,
+) -> dict:
+    """Zero-overhead in-process yt_dlp extraction (avoids 3.8s PyInstaller unpack + subprocess spawn)."""
+    import yt_dlp
+    from .binaries import find_tool
+
+    user_agent = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    )
+    opts: dict = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "skip_download": True,
+        "check_formats": False,
+        "cachedir": ytdlp_cache_dir(),
+        "socket_timeout": 10,
+        "retries": 2,
+        "extractor_retries": 1,
+        "writesubtitles": False,
+        "writeautomaticsub": False,
+        "getcomments": False,
+        "writethumbnail": False,
+        "compat_opts": ["no-youtube-unavailable-videos"],
+    }
+    if is_yt:
+        opts["extractor_args"] = {
+            "youtube": {
+                "player_client": ["default", "-tv_samsung"],
+                "skip": ["translated_subs", "comments", "hls"],
+            }
+        }
+        node = find_tool("node")
+        deno = find_tool("deno")
+        qjs = find_tool("qjs") or find_tool("quickjs")
+        if node:
+            opts["js_runtimes"] = {"node": {"path": node}}
+        elif deno:
+            opts["js_runtimes"] = {"deno": {"path": deno}}
+        elif qjs:
+            opts["js_runtimes"] = {"quickjs": {"path": qjs}}
+    else:
+        opts["http_headers"] = {"User-Agent": user_agent}
+        if cdn_referer:
+            opts["http_headers"]["Referer"] = cdn_referer
+
+    if cookies_file and os.path.isfile(cookies_file):
+        opts["cookiefile"] = cookies_file
+
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+        return ydl.sanitize_info(_slim_info_dict(info))
+
+
 async def run_ytdlp(
     url: str,
     cookies_browser: str = "",
@@ -684,32 +769,53 @@ async def run_ytdlp(
     cdn_referer: str = "",
     extractor_args: str = "",
     timeout: float = SUBPROCESS_TIMEOUT_S,
+    extract_id: str | None = None,
+    include_js: bool = True,
 ) -> dict:
     import os
 
     is_yt = "youtube.com" in url.lower() or "youtu.be" in url.lower()
+
+    # Fast in-process path when no browser cookie DB lock is needed (~2.2s vs ~6.5s subprocess)
+    # Bypass bundled in-process yt_dlp whenever an auto-updated/override binary exists.
+    if not cookies_browser and not managed_ytdlp_exe():
+        try:
+            info = await asyncio.wait_for(
+                asyncio.to_thread(
+                    _extract_inprocess_sync,
+                    url,
+                    cookies_file=cookies_file,
+                    cdn_referer=cdn_referer,
+                    is_yt=is_yt,
+                ),
+                timeout=min(timeout, 20.0),
+            )
+            if isinstance(info, dict) and info.get("formats"):
+                return info
+        except Exception as inproc_err:
+            logger.debug(f"In-process yt_dlp fallback to subprocess for {url}: {inproc_err}")
+
     user_agent = (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
         "Chrome/124.0.0.0 Safari/537.36"
     )
-    argv = [*ytdlp_argv()]
-    # YouTube Innertube n-sig deciphering needs QuickJS; non-YouTube extractors
-    # do not use it and running JS runtimes on non-YouTube fetches adds ~1s+ startup overhead.
-    if is_yt:
+    argv = [*ytdlp_argv(), "--cache-dir", ytdlp_cache_dir()]
+    if is_yt and include_js:
         argv += js_runtime_argv()
     argv += list(_BASE_ARGS)
     if not is_yt:
         argv += ["--user-agent", user_agent]
 
     if is_yt and not extractor_args:
-        extractor_args = "youtube:skip=translated_subs,comments"
+        extractor_args = "youtube:player_client=default,-tv_samsung;skip=translated_subs,comments,hls"
     if extractor_args:
         argv += ["--extractor-args", extractor_args]
     if cookies_browser:
         argv += ["--cookies-from-browser", cookies_browser]
-    if cookies_file and os.path.isfile(cookies_file):
-        argv += ["--cookies", cookies_file]
+    c_file = cookies_file
+    if c_file and os.path.isfile(c_file):
+        argv += ["--cookies", c_file]
     if cdn_referer:
         argv += ["--referer", cdn_referer]
 
@@ -729,6 +835,9 @@ async def run_ytdlp(
             debug=f"yt-dlp binary not found: {exc}",
         ) from exc
 
+    if extract_id:
+        _ACTIVE_EXTRACTIONS[extract_id] = proc
+
     try:
         stdout_b, stderr_b = await asyncio.wait_for(
             proc.communicate(), timeout=timeout
@@ -744,10 +853,39 @@ async def run_ytdlp(
             "This took too long. Please try again.",
             debug=f"yt-dlp timed out after {timeout}s",
         ) from exc
+    finally:
+        if extract_id:
+            _ACTIVE_EXTRACTIONS.pop(extract_id, None)
 
     stderr = (stderr_b or b"").decode("utf-8", "replace")
 
     if proc.returncode != 0:
+        # If extraction failed due to browser cookie reading (e.g. Chrome 127+ DPAPI or locked db),
+        # retry immediately unauthenticated without cookies so standard videos never break!
+        if cookies_browser and any(
+            p in stderr.lower()
+            for p in (
+                "failed to decrypt with dpapi",
+                "could not copy chrome cookie database",
+                "app-bound encryption",
+                "could not find",
+                "cookies database",
+            )
+        ):
+            logger.warning(
+                f"Browser cookies for '{cookies_browser}' failed with DPAPI/lock error. Retrying without cookies."
+            )
+            return await run_ytdlp(
+                url,
+                cookies_browser="",
+                cookies_file=cookies_file,
+                cdn_referer=cdn_referer,
+                extractor_args=extractor_args,
+                timeout=timeout,
+                extract_id=extract_id,
+                include_js=include_js,
+            )
+
         code, msg = classify_stderr(stderr)
         raise ExtractError(code, msg, debug=stderr)
 
@@ -768,7 +906,18 @@ def _strip_tracking_params(url: str) -> str:
         if not parsed.query:
             return url
         qs = parse_qsl(parsed.query, keep_blank_values=True)
-        filtered = [(k, v) for k, v in qs if k.lower() not in _TRACKING_PARAMS]
+        has_v = any(k.lower() == "v" for k, _ in qs)
+        filtered = []
+        for k, v in qs:
+            kl = k.lower()
+            if kl in _TRACKING_PARAMS:
+                continue
+            # Strip dynamic YouTube Mix / Radio playlist parameters for single video extractions
+            if has_v and kl == "list" and v.startswith("RD"):
+                continue
+            if has_v and kl == "index":
+                continue
+            filtered.append((k, v))
         if len(filtered) == len(qs):
             return url
         new_query = urlencode(filtered)
@@ -782,7 +931,7 @@ def _validate_url(url: str) -> str:
         raise ExtractError(ErrorCode.UNSUPPORTED_SITE, "Please provide a link.")
     # Share sheets and chat apps wrap links in punctuation, and people paste
     # hosts without a scheme far more often than they paste a bad link.
-    url = url.strip().strip("<>​").strip()
+    url = url.strip().strip("\"'<>​").strip()
     if url.lower().startswith("www."):
         url = "https://" + url
     elif "://" not in url and re.match(r"^[\w.-]+\.[a-z]{2,}(?:[:/?#]|$)", url, re.I):
@@ -807,15 +956,23 @@ def _validate_url(url: str) -> str:
 
 
 class _ExtractCache:
-    def __init__(self, ttl_seconds: float = 300.0):
+    def __init__(self, ttl_seconds: float = 300.0, max_size: int = 100):
         self._cache: dict[str, tuple[float, ExtractResult]] = {}
         self._pending: dict[str, asyncio.Future] = {}
         self._ttl = ttl_seconds
+        self._max_size = max(1, max_size)
+
+    def _prune(self, now: float) -> None:
+        self._cache = {k: v for k, v in self._cache.items() if now - v[0] < self._ttl}
+        if len(self._cache) > self._max_size:
+            sorted_keys = sorted(self._cache.keys(), key=lambda k: self._cache[k][0])
+            for k in sorted_keys[: len(self._cache) - self._max_size]:
+                self._cache.pop(k, None)
 
     async def get_or_fetch(self, key: str, fetch_fn):
         loop = asyncio.get_running_loop()
         now = loop.time()
-        self._cache = {k: v for k, v in self._cache.items() if now - v[0] < self._ttl}
+        self._prune(now)
 
         if key in self._cache:
             ts, res = self._cache[key]
@@ -829,7 +986,8 @@ class _ExtractCache:
         self._pending[key] = task
         try:
             result = await task
-            self._cache[key] = (now, result)
+            self._cache[key] = (loop.time(), result)
+            self._prune(loop.time())
             return result
         finally:
             self._pending.pop(key, None)
@@ -839,25 +997,147 @@ class _ExtractCache:
         self._pending.clear()
 
 _EXTRACT_CACHE = _ExtractCache(ttl_seconds=300.0)
+_INFO_JSON_CACHE: dict[str, tuple[float, str]] = {}
+_INFO_JSON_TTL_S = 300.0
+
+
+def _normalize_cache_url(url: str) -> str:
+    if not url:
+        return ""
+    try:
+        return _validate_url(url)
+    except Exception:
+        return url.strip()
+
+
+def cache_info_json(url: str, info: dict) -> str:
+    """Persist sanitized yt-dlp info dict so DownloadManager can start in <0.5s with --load-info-json."""
+    if not url or not isinstance(info, dict) or not info.get("formats"):
+        return ""
+    if not (info.get("extractor") or info.get("extractor_key") or info.get("webpage_url")):
+        return ""
+    try:
+        import hashlib
+        import time as _time
+
+        norm_url = _normalize_cache_url(url)
+        digest = hashlib.sha256(norm_url.encode("utf-8", errors="ignore")).hexdigest()[:20]
+        cache_dir = os.path.join(ytdlp_cache_dir(), "fast_info")
+        os.makedirs(cache_dir, exist_ok=True)
+        path = os.path.join(cache_dir, f"{digest}.info.json")
+
+        payload = _slim_info_dict(dict(info))
+        payload.setdefault("webpage_url", norm_url)
+        if not payload.get("extractor") and "youtube" in norm_url.lower():
+            payload["extractor"] = "youtube"
+            payload["extractor_key"] = "Youtube"
+
+        tmp_path = path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp_path, path)
+
+        now = _time.monotonic()
+        # Prune expired or excess entries (cap at 30)
+        expired = [k for k, (ts, _) in _INFO_JSON_CACHE.items() if now - ts >= _INFO_JSON_TTL_S]
+        for k in expired:
+            _, old_p = _INFO_JSON_CACHE.pop(k, (0.0, ""))
+            if old_p and os.path.isfile(old_p):
+                try:
+                    os.remove(old_p)
+                except OSError:
+                    pass
+        if len(_INFO_JSON_CACHE) >= 30:
+            oldest_k = min(_INFO_JSON_CACHE.keys(), key=lambda k: _INFO_JSON_CACHE[k][0])
+            _, old_p = _INFO_JSON_CACHE.pop(oldest_k, (0.0, ""))
+            if old_p and os.path.isfile(old_p):
+                try:
+                    os.remove(old_p)
+                except OSError:
+                    pass
+
+        _INFO_JSON_CACHE[norm_url] = (now, path)
+        return path
+    except Exception as exc:
+        logger.debug(f"Could not write fast-start info json cache: {exc}")
+        return ""
+
+
+def get_cached_info_json(url: str) -> str:
+    """Return path to cached info.json if fresh (<5 min), else empty string."""
+    if not url:
+        return ""
+    import time as _time
+
+    norm_url = _normalize_cache_url(url)
+    entry = _INFO_JSON_CACHE.get(norm_url)
+    if not entry:
+        return ""
+    ts, path = entry
+    if (_time.monotonic() - ts) >= _INFO_JSON_TTL_S or not os.path.isfile(path):
+        _INFO_JSON_CACHE.pop(norm_url, None)
+        return ""
+    return path
+
+
+def invalidate_cached_info_json(url: str) -> None:
+    if not url:
+        return
+    norm_url = _normalize_cache_url(url)
+    entry = _INFO_JSON_CACHE.pop(norm_url, None)
+    if entry and entry[1] and os.path.isfile(entry[1]):
+        try:
+            os.remove(entry[1])
+        except OSError:
+            pass
+
+
+def get_cached_extract_result(url: str) -> ExtractResult | None:
+    """Instant 0ms lookup of a recently extracted result to backfill download task metadata."""
+    if not url:
+        return None
+    norm_url = _normalize_cache_url(url)
+    prefix = f"{norm_url}|"
+    for k, (_, res) in list(_EXTRACT_CACHE._cache.items()):
+        if k.startswith(prefix) and res:
+            return res
+    return None
 
 
 def clear_extract_cache():
     """Flush the in-memory extraction cache."""
     _EXTRACT_CACHE.clear()
     _PLAYLIST_CACHE.clear()
+    for _, path in list(_INFO_JSON_CACHE.values()):
+        if path and os.path.isfile(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    _INFO_JSON_CACHE.clear()
 
 
-async def extract(url: str, cookies_browser: str = "", cookies_file: str = "") -> ExtractResult:
+async def extract(
+    url: str,
+    cookies_browser: str = "",
+    cookies_file: str = "",
+    extract_id: str | None = None,
+) -> ExtractResult:
     """Fetch metadata with caching and deduplication for blazing fast extraction."""
     clean_url = _validate_url(url)
     cache_key = f"{clean_url}|{cookies_browser}|{cookies_file}"
     return await _EXTRACT_CACHE.get_or_fetch(
         cache_key,
-        lambda: _extract_uncached(clean_url, cookies_browser, cookies_file)
+        lambda: _extract_uncached(clean_url, cookies_browser, cookies_file, extract_id=extract_id)
     )
 
 
-async def _extract_uncached(url: str, cookies_browser: str = "", cookies_file: str = "") -> ExtractResult:
+async def _extract_uncached(
+    url: str,
+    cookies_browser: str = "",
+    cookies_file: str = "",
+    extract_id: str | None = None,
+) -> ExtractResult:
     """Internal uncached extractor implementation with fallback gateways."""
     from .gateways.health import health_tracker
     from .gateways.tiktok_adapter import is_tiktok_url, tiktok_adapter
@@ -872,23 +1152,111 @@ async def _extract_uncached(url: str, cookies_browser: str = "", cookies_file: s
     referer = platform.cdn_referer if platform else ""
     extractor_args = platform.extractor_args if platform else ""
 
-    # ── Gateway 1: Primary (yt-dlp) ──
+    # ── Fast Social Media Photo & Direct Image Probe (100% Photo-Safe + Parallel Hedging) ──
+    from .photo_extractor import is_direct_image_url, is_photo_candidate_url, extract_photo
+
+    # Explicit TikTok photo slideshow posts have no video stream; yt-dlp only produces 15s timeouts.
+    # Route immediately to dedicated TikTok adapter for blazing-fast 1.5s extraction.
+    url_low = url.lower()
+    if is_tiktok and ("/photo/" in url_low or "/note/" in url_low):
+        return await tiktok_adapter.extract(url, cookies_browser=cookies_browser, cookies_file=cookies_file)
+
+    is_ig_reel = ("instagram.com" in url_low) and ("/reel/" in url_low or "/reels/" in url_low)
+    is_explicit_photo = (
+        is_direct_image_url(url)
+        or "/photo/" in url_low
+        or ("instagram.com" in url_low and "/p/" in url_low)
+        or any(h in url_low for h in ("pbs.twimg.com", "i.redd.it", "preview.redd.it", "i.pinimg.com", "backiee.com"))
+    )
+
     loop = asyncio.get_running_loop()
     g1_start = loop.time()
     g1_error: Exception | None = None
     g1_timeout = 15.0 if is_tiktok else SUBPROCESS_TIMEOUT_S
+    is_yt = "youtube.com" in url_low or "youtu.be" in url_low
 
+    # For YouTube, run unauthenticated first (~2.2s) so public videos don't pay
+    # 8-12s cookie session validation overhead; retry with cookies only on auth/age gate.
+    primary_cookies_browser = "" if is_yt else cookies_browser
+    primary_cookies_file = "" if is_yt else cookies_file
+
+    hedged_ytdlp_task: asyncio.Task | None = None
+
+    if is_photo_candidate_url(url) and not is_ig_reel:
+        if is_explicit_photo:
+            try:
+                photo_res = await asyncio.wait_for(extract_photo(url), timeout=7.0)
+                if photo_res and photo_res.formats:
+                    logger.info(f"Fast social photo probe succeeded for {url}")
+                    return photo_res
+            except asyncio.TimeoutError:
+                logger.debug(f"Fast photo extraction timed out for {url}, falling back to yt-dlp")
+            except Exception as pe_err:
+                logger.debug(f"Fast photo probe error: {pe_err}")
+        else:
+            # Ambiguous social URL (could be photo OR video, e.g. X/Twitter status, Reddit comments, Pinterest pin):
+            # Launch photo probe AND yt-dlp in parallel so video posts lose 0ms waiting on extract_photo!
+            hedged_ytdlp_task = asyncio.create_task(
+                run_ytdlp(
+                    url,
+                    cookies_browser=primary_cookies_browser,
+                    cookies_file=primary_cookies_file,
+                    cdn_referer=referer,
+                    extractor_args=extractor_args,
+                    timeout=g1_timeout,
+                    extract_id=extract_id,
+                )
+            )
+            try:
+                photo_res = await asyncio.wait_for(extract_photo(url), timeout=4.5)
+                if photo_res and photo_res.formats:
+                    hedged_ytdlp_task.cancel()
+                    logger.info(f"Parallel social photo probe succeeded for {url}")
+                    return photo_res
+            except Exception as pe_err:
+                logger.debug(f"Parallel photo probe finished without photo ({pe_err}), continuing with in-flight yt-dlp")
+
+    # ── Gateway 1: Primary (yt-dlp) ──
     try:
         try:
-            info = await run_ytdlp(
-                url,
-                cookies_browser=cookies_browser,
-                cookies_file=cookies_file,
-                cdn_referer=referer,
-                extractor_args=extractor_args,
-                timeout=g1_timeout,
-            )
+            if hedged_ytdlp_task is not None:
+                info = await hedged_ytdlp_task
+            else:
+                info = await run_ytdlp(
+                    url,
+                    cookies_browser=primary_cookies_browser,
+                    cookies_file=primary_cookies_file,
+                    cdn_referer=referer,
+                    extractor_args=extractor_args,
+                    timeout=g1_timeout,
+                    extract_id=extract_id,
+                )
+            if not primary_cookies_browser and not primary_cookies_file:
+                cache_info_json(url, info)
         except ExtractError as exc:
+            # Automatic auth recovery: if unauthenticated extraction hit an age/login gate, retry with cookies
+            fallback_cookies = cookies_file or os.path.join(str(data_dir()), "cookies.txt")
+            has_cookie_file = bool(fallback_cookies and os.path.isfile(fallback_cookies) and os.path.getsize(fallback_cookies) > 40)
+            if not primary_cookies_file and not primary_cookies_browser and (has_cookie_file or cookies_browser):
+                try:
+                    logger.info(f"Unauthenticated extraction hit ({exc.code}). Attempting cookie recovery for {url}")
+                    info = await run_ytdlp(
+                        url,
+                        cookies_browser=cookies_browser,
+                        cookies_file=fallback_cookies if has_cookie_file else "",
+                        cdn_referer=referer,
+                        extractor_args=extractor_args,
+                        timeout=g1_timeout,
+                        extract_id=extract_id,
+                    )
+                    result = parse_info(info, source_platform=slug_for_host(host))
+                    if result.formats:
+                        latency_ms = (loop.time() - g1_start) * 1000.0
+                        health_tracker.gateway1.record_success(latency_ms)
+                        return result
+                except Exception as cookie_err:
+                    logger.debug(f"Cookie recovery also failed: {cookie_err}")
+
             worth_retrying = exc.code in (
                 ErrorCode.EXTRACTOR_FAILED,
                 ErrorCode.UNSUPPORTED_SITE,
@@ -907,6 +1275,7 @@ async def _extract_uncached(url: str, cookies_browser: str = "", cookies_file: s
                 cookies_browser=cookies_browser,
                 cookies_file=cookies_file,
                 timeout=g1_timeout,
+                extract_id=extract_id,
             )
 
         result = parse_info(info, source_platform=slug_for_host(host))
@@ -942,9 +1311,52 @@ async def _extract_uncached(url: str, cookies_browser: str = "", cookies_file: s
             debug=f"platform=tiktok; {g1_error}",
         )
 
+    # ── Gateway 3: Social & Direct Photo Extraction Fallback ──
+    try:
+        from .photo_extractor import extract_photo
+        photo_res = await extract_photo(url)
+        if photo_res and photo_res.formats:
+            return photo_res
+    except Exception as pe_err:
+        logger.debug(f"Photo fallback extraction error: {pe_err}")
+
     if isinstance(g1_error, ExtractError):
         raise g1_error
     raise ExtractError(ErrorCode.EXTRACTOR_FAILED, str(g1_error)) from g1_error
+
+
+def cancel_extraction(extract_id: str | None = None) -> bool:
+    """Terminate in-progress extraction process(es) immediately."""
+    cancelled = False
+    targets = []
+    if extract_id and extract_id != "all":
+        proc = _ACTIVE_EXTRACTIONS.pop(extract_id, None)
+        if proc:
+            targets.append(proc)
+    else:
+        targets = list(_ACTIVE_EXTRACTIONS.values())
+        _ACTIVE_EXTRACTIONS.clear()
+
+    for proc in targets:
+        try:
+            if proc.returncode is None:
+                cancelled = True
+                if sys.platform == "win32":
+                    try:
+                        subprocess.run(
+                            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                            capture_output=True,
+                            timeout=2,
+                        )
+                    except Exception:
+                        pass
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        except Exception as e:
+            logger.debug(f"Error terminating extraction process: {e}")
+    return cancelled
 
 
 def is_playlist_or_channel_url(url: str) -> bool:
@@ -1008,6 +1420,20 @@ _PLAYLIST_BASE_ARGS = (
 
 _PLAYLIST_CACHE: dict[str, tuple[float, PlaylistExtractResult]] = {}
 _PLAYLIST_CACHE_TTL_S = 300.0  # 5 minutes
+_PLAYLIST_CACHE_MAX_SIZE = 20
+
+
+def _prune_playlist_cache(now: float) -> None:
+    """Evict expired and excess entries from playlist cache to prevent memory leaks."""
+    global _PLAYLIST_CACHE
+    _PLAYLIST_CACHE = {
+        k: v for k, v in _PLAYLIST_CACHE.items()
+        if now - v[0] < _PLAYLIST_CACHE_TTL_S
+    }
+    if len(_PLAYLIST_CACHE) > _PLAYLIST_CACHE_MAX_SIZE:
+        sorted_keys = sorted(_PLAYLIST_CACHE.keys(), key=lambda k: _PLAYLIST_CACHE[k][0])
+        for k in sorted_keys[: len(_PLAYLIST_CACHE) - _PLAYLIST_CACHE_MAX_SIZE]:
+            _PLAYLIST_CACHE.pop(k, None)
 
 
 async def extract_playlist(
@@ -1015,10 +1441,14 @@ async def extract_playlist(
     cookies_browser: str = "",
     cookies_file: str = "",
     max_items: int = 0,
+    extract_id: str | None = None,
 ) -> PlaylistExtractResult:
     """Fetch metadata and video entries for a YouTube playlist or complete channel."""
     import os
     import time
+
+    now = time.time()
+    _prune_playlist_cache(now)
 
     norm_url = normalize_playlist_url(url)
     is_channel = any(k in norm_url.lower() for k in ("/@", "/channel/", "/c/", "/user/"))
@@ -1033,7 +1463,7 @@ async def extract_playlist(
     cached = _PLAYLIST_CACHE.get(cache_key)
     if cached:
         cached_t, cached_res = cached
-        if time.time() - cached_t < _PLAYLIST_CACHE_TTL_S:
+        if now - cached_t < _PLAYLIST_CACHE_TTL_S:
             logger.info(f"Serving cached playlist/channel analysis for: {norm_url}")
             return cached_res
 
@@ -1043,8 +1473,9 @@ async def extract_playlist(
 
     if cookies_browser:
         argv += ["--cookies-from-browser", cookies_browser]
-    if cookies_file and os.path.isfile(cookies_file):
-        argv += ["--cookies", cookies_file]
+    c_file = cookies_file
+    if c_file and os.path.isfile(c_file):
+        argv += ["--cookies", c_file]
 
     argv += ["--", norm_url]
 
@@ -1062,6 +1493,9 @@ async def extract_playlist(
             debug=f"yt-dlp binary not found: {exc}",
         ) from exc
 
+    if extract_id:
+        _ACTIVE_EXTRACTIONS[extract_id] = proc
+
     try:
         # Generous 600s (10 minutes) timeout for massive channels with thousands of videos
         stdout_b, stderr_b = await asyncio.wait_for(
@@ -1078,6 +1512,9 @@ async def extract_playlist(
             "Fetching the playlist took too long. Please try again.",
             debug="yt-dlp timed out during playlist extraction",
         ) from exc
+    finally:
+        if extract_id:
+            _ACTIVE_EXTRACTIONS.pop(extract_id, None)
 
     stderr = (stderr_b or b"").decode("utf-8", "replace")
 

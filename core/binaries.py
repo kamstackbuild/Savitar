@@ -22,7 +22,7 @@ from pathlib import Path
 
 IS_WIN = sys.platform == "win32"
 EXE = ".exe" if IS_WIN else ""
-BUILD_PROVENANCE_TAG = "Savitar-CleanPC-Verified-Build-v1.0.0"
+BUILD_PROVENANCE_TAG = "Savitar-CleanPC-Verified-Build-v1.1.0"
 
 
 def resource_root() -> Path:
@@ -89,16 +89,19 @@ def bin_dir() -> Path:
 
 def _candidates(name: str) -> list[Path]:
     filename = f"{name}{EXE}"
-    # Check bin/ next to the exe first, then app dir, then updater bin in data_dir
+    # Check updater bin in data_dir first so newly updated binaries take precedence,
+    # then legacy APPDATA, then bundled bin next to the exe, then app dir
     paths = [
-        app_dir() / "bin" / filename,
-        app_dir() / filename,
         bin_dir() / filename,
     ]
     # Check legacy APPDATA location if different from data_dir
     legacy_appdata = os.environ.get("APPDATA")
     if legacy_appdata and IS_WIN:
         paths.append(Path(legacy_appdata) / "Savitar" / "bin" / filename)
+    paths.extend([
+        app_dir() / "bin" / filename,
+        app_dir() / filename,
+    ])
     bundled = bundle_dir()
     if bundled:
         paths.extend([
@@ -119,6 +122,14 @@ def _candidates(name: str) -> list[Path]:
 
 
 _TOOL_CACHE: dict[str, str | None] = {}
+
+
+def clear_tool_cache(name: str | None = None) -> None:
+    """Invalidate cached tool paths so freshly updated or moved binaries are immediately picked up."""
+    if name:
+        _TOOL_CACHE.pop(name, None)
+    else:
+        _TOOL_CACHE.clear()
 
 
 def find_tool(name: str) -> str | None:
@@ -145,8 +156,8 @@ def find_tool(name: str) -> str | None:
             _TOOL_CACHE[name] = res
             return res
 
-    # Only fall back to PATH when running in development (not frozen)
-    if not getattr(sys, "frozen", False):
+    # Fall back to PATH in development, or for system JS runtimes (node/deno/bun) even when frozen
+    if not getattr(sys, "frozen", False) or name in ("node", "deno", "bun"):
         resolved = shutil.which(name)
         if resolved:
             res = str(Path(resolved).resolve())
@@ -157,8 +168,50 @@ def find_tool(name: str) -> str | None:
     return None
 
 
+def ytdlp_cache_dir() -> str:
+    """Persistent cache directory for yt-dlp (caches solved YouTube player JS challenges)."""
+    d = data_dir() / "ytdlp-cache"
+    d.mkdir(parents=True, exist_ok=True)
+    return str(d)
+
+
+def managed_ytdlp_exe() -> str | None:
+    """Return an explicit or auto-updated yt-dlp binary path when present.
+
+    Checks ``YT_DLP_BIN``, ``bin_dir()/yt-dlp(.exe)``, and legacy ``%APPDATA%/Savitar/bin``.
+    Deliberately excludes bundled ``app_dir()/bin`` so fresh installs retain the
+    zero-unpack bundled Python module until auto-update installs a newer binary.
+    """
+    env_override = os.environ.get("YT_DLP_BIN")
+    if env_override:
+        if os.path.isfile(env_override):
+            return str(Path(env_override).resolve())
+        resolved = shutil.which(env_override)
+        if resolved:
+            return str(Path(resolved).resolve())
+
+    filename = f"yt-dlp{EXE}"
+    candidates = [bin_dir() / filename]
+    legacy_appdata = os.environ.get("APPDATA")
+    if legacy_appdata and IS_WIN:
+        candidates.append(Path(legacy_appdata) / "Savitar" / "bin" / filename)
+
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand.resolve())
+    return None
+
+
 def ytdlp_argv() -> list[str]:
-    """Command prefix that runs yt-dlp, falling back to the python module."""
+    """Command prefix that runs yt-dlp, honoring auto-updated binaries first."""
+    managed = managed_ytdlp_exe()
+    if managed:
+        return [managed]
+    try:
+        import yt_dlp  # noqa: F401
+        return [sys.executable, "-m", "yt_dlp"]
+    except ImportError:
+        pass
     exe = find_tool("yt-dlp")
     if exe:
         return [exe]
@@ -166,16 +219,19 @@ def ytdlp_argv() -> list[str]:
 
 
 def js_runtime_argv() -> list[str]:
-    """Return --js-runtimes and --remote-components flag if a supported JavaScript engine (quickjs, node, deno) is found."""
-    qjs = find_tool("qjs") or find_tool("quickjs")
-    if qjs:
-        return ["--js-runtimes", f"quickjs:{qjs}", "--remote-components", "ejs:github"]
+    """Return --js-runtimes flag prioritizing JITted engines (node, deno, bun) over interpreted quickjs."""
     node = find_tool("node")
     if node:
-        return ["--js-runtimes", f"node:{node}", "--remote-components", "ejs:github"]
+        return ["--js-runtimes", f"node:{node}"]
     deno = find_tool("deno")
     if deno:
-        return ["--js-runtimes", f"deno:{deno}", "--remote-components", "ejs:github"]
+        return ["--js-runtimes", f"deno:{deno}"]
+    bun = find_tool("bun")
+    if bun:
+        return ["--js-runtimes", f"bun:{bun}"]
+    qjs = find_tool("qjs") or find_tool("quickjs")
+    if qjs:
+        return ["--js-runtimes", f"quickjs:{qjs}"]
     return []
 
 

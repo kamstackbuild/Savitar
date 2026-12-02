@@ -5,8 +5,8 @@ type: software
 authors:
   - family-names: "KamStackBuilds"
     given-names: "Kamran"
-repository-code: "https://github.com/kamstackbuild/Savitar-Desktop"
-url: "https://github.com/kamstackbuild/Savitar-Desktop/releases/latest"
+repository-code: "https://github.com/kamstackbuild/Savitar"
+url: "https://github.com/kamstackbuild/Savitar/releases/latest"
 license: MIT
 version: "1.0.0"
 date-released: "2026-09-18"

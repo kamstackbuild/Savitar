@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Savitar Grabber</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="popup-container">
+    <!-- Header -->
+    <header class="header">
+      <div class="brand">
+        <span class="brand-icon">⚡</span>
+        <span class="brand-name">Savitar Grabber</span>
+      </div>
+      <div id="status-badge" class="status-badge status-offline">
+        <span class="status-dot"></span>
+        <span id="status-text">Checking...</span>
+      </div>
+    </header>
+
+    <!-- Main Content -->
+    <main class="content">
+      <!-- Active Video Card -->
+      <section id="media-section" class="card media-card hidden">
+        <div class="card-label">Detected On This Page</div>
+        <div class="media-body">
+          <img id="media-thumb" class="media-thumb" src="" alt="Thumbnail">
+          <div class="media-info">
+            <h4 id="media-title" class="media-title">Loading video...</h4>
+            <div class="media-meta">
+              <span id="media-domain">YouTube</span>
+              <span id="media-duration" class="meta-tag">--:--</span>
+            </div>
+          </div>
+        </div>
+        <div class="media-actions">
+          <button id="btn-download-best" class="btn btn-primary">
+            <span>⬇ Download in Savitar</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- Offline / No Video Fallback -->
+      <section id="fallback-section" class="card fallback-card">
+        <div id="fallback-message" class="fallback-text">
+          Checking current tab for downloadable video streams...
+        </div>
+        <div class="quick-input-group">
+          <input type="text" id="manual-url-input" class="input-text" placeholder="Paste video link here...">
+          <button id="btn-manual-download" class="btn btn-secondary">Download</button>
+        </div>
+      </section>
+
+      <!-- Preferences -->
+      <section class="card options-card">
+        <div class="toggle-row">
+          <span>Show floating bar on videos</span>
+          <label class="switch">
+            <input type="checkbox" id="toggle-overlay" checked>
+            <span class="slider"></span>
+          </label>
+        </div>
+      </section>
+    </main>
+
+    <!-- Footer -->
+    <footer class="footer">
+      <button id="btn-open-app" class="btn-text">
+        <span>↗ Focus Savitar App</span>
+      </button>
+      <span id="port-label" class="port-text">Port: --</span>
+    </footer>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

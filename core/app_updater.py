@@ -14,7 +14,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 DEFAULT_GITHUB_REPO = "kamstackbuild/Savitar"
 
 _UA = {"User-Agent": f"Savitar-App/{APP_VERSION}"}

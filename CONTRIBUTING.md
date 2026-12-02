@@ -8,8 +8,8 @@ Thank you for your interest in Savitar! We welcome bug reports, feature requests
 
 If you encounter a bug or issue:
 
-1. Check [existing issues](https://github.com/kamstackbuild/Savitar-Desktop/issues) to avoid duplicates.
-2. Open a [new issue](https://github.com/kamstackbuild/Savitar-Desktop/issues/new) with:
+1. Check [existing issues](https://github.com/kamstackbuild/Savitar/issues) to avoid duplicates.
+2. Open a [new issue](https://github.com/kamstackbuild/Savitar/issues/new) with:
    - **Savitar version** (shown in About section)
    - **Windows version** (e.g., Windows 11 23H2)
    - **Steps to reproduce** the issue

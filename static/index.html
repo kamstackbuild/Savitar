@@ -5,9 +5,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Savitar — Your Fastest Video Downloader</title>
     <meta name="description" content="Download videos and images from YouTube, Instagram, TikTok, Twitter, Facebook and more. Free, fast, no watermarks.">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.googleapis.com" crossorigin>
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:ital,wght@0,300;0,400;0,500;0,600;0,700;0,800;1,400&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:ital,wght@0,300;0,400;0,500;0,600;0,700;0,800;1,400&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+    <noscript><link href="https://fonts.googleapis.com/css2?family=Inter:ital,wght@0,300;0,400;0,500;0,600;0,700;0,800;1,400&display=swap" rel="stylesheet"></noscript>
     <link rel="icon" type="image/png" href="/static/favicon-96x96.png" sizes="96x96" />
     <link rel="shortcut icon" href="/static/favicon.ico" />
     <link rel="apple-touch-icon" sizes="180x180" href="/static/apple-touch-icon.png" />
@@ -63,6 +64,12 @@
                     <path d="M21 13v2a4 4 0 0 1-4 4H3"/>
                 </svg>
                 <span>Convert</span>
+            </a>
+            <a href="#" class="nav-item" data-page="extension" id="nav-extension">
+                <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M20.5 11H19V7c0-1.1-.9-2-2-2h-4V3.5a2.5 2.5 0 0 0-5 0V5H4c-1.1 0-1.99.9-1.99 2v3.8H3.5c1.49 0 2.7 1.21 2.7 2.7s-1.21 2.7-2.7 2.7H2v4c0 1.1.9 2 2 2h3.8v-1.5c0-1.49 1.21-2.7 2.7-2.7s2.7 1.21 2.7 2.7V22H17c1.1 0 2-.9 2-2v-4h1.5a2.5 2.5 0 0 0 0-5z"/>
+                </svg>
+                <span>Extension</span>
             </a>
             <a href="#" class="nav-item" data-page="upcoming" id="nav-upcoming">
                 <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -179,6 +186,9 @@
                             <div class="sk-line w100 h36"></div>
                         </div>
                     </div>
+                    <div class="sk-cancel-wrap">
+                        <button type="button" class="btn-cancel-extract" id="btn-cancel-extract">✕ Cancel Analysis</button>
+                    </div>
                 </div>
 
                 <!-- Error State -->
@@ -198,10 +208,11 @@
                 <div class="result-area hidden" id="result-card">
                     <div class="result-card extraction-card">
                         <div class="media-thumb-wrap">
-                            <img id="result-thumb" src="" alt="Video thumbnail">
+                            <img id="result-thumb" src="" alt="Thumbnail preview" referrerpolicy="no-referrer">
                             <div class="thumb-fallback" id="thumbnail-fallback">▶</div>
                             <span class="kind-tag" id="result-kind">VIDEO</span>
                             <span class="duration-tag" id="result-duration">0:00</span>
+                            <span class="duration-tag photo-dim-tag hidden" id="result-photo-dim">UHD</span>
                         </div>
                         <div class="media-info">
                             <h2 class="media-title" id="result-title">Title</h2>
@@ -213,6 +224,7 @@
                                     <button type="button" class="fft-btn active" data-fmt-tab="all">All</button>
                                     <button type="button" class="fft-btn" data-fmt-tab="video">🎥 Video</button>
                                     <button type="button" class="fft-btn" data-fmt-tab="audio">🎵 Audio</button>
+                                    <button type="button" class="fft-btn" data-fmt-tab="photo">📷 Photo</button>
                                 </div>
                                 <button type="button" class="btn-toggle-all-qualities" id="btn-toggle-all-qualities" title="Show or hide advanced raw formats">
                                     <span id="toggle-qualities-text">Advanced Formats</span>
@@ -331,6 +343,9 @@
                             <div class="sk-line w40"></div>
                             <div class="sk-line w100 h36 mt12"></div>
                         </div>
+                    </div>
+                    <div class="sk-cancel-wrap">
+                        <button type="button" class="btn-cancel-extract" id="btn-cancel-playlist-extract">✕ Cancel Playlist Analysis</button>
                     </div>
                     <div class="sk-items-wrap">
                         <div class="sk-item-row"></div>
@@ -601,6 +616,188 @@
             </div>
         </div>
 
+        <!-- ━━ PAGE: EXTENSION ━━ -->
+        <div class="page" id="page-extension">
+            <div class="page-header">
+                <div>
+                    <h2 class="page-title">Browser Extension</h2>
+                    <p class="page-sub">1-click YouTube &amp; web video grabber for Chrome, Edge, and Brave</p>
+                </div>
+                <div class="page-header-actions" style="display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                    <button type="button" class="btn btn-secondary btn-save-extension-desktop" id="btn-save-extension-desktop" style="display: inline-flex; align-items: center; gap: 6px; font-weight: 600;">
+                        <span>Copy to Desktop</span>
+                    </button>
+                    <button type="button" class="btn btn-primary btn-open-extension-folder" id="btn-open-extension-folder-page" style="display: inline-flex; align-items: center; gap: 8px; font-weight: 600;">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+                        </svg>
+                        <span>Open &amp; Highlight Folder</span>
+                    </button>
+                </div>
+            </div>
+
+            <div class="extension-content">
+                <!-- Top Split: Install Guide + Live Real Screenshot -->
+                <div class="extension-hero-split">
+                    <!-- Left: Installation Instructions -->
+                    <div class="extension-install-card">
+                        <div class="extension-card-header">
+                            <div class="extension-badge-pulse" id="ext-connection-badge">
+                                <span class="pulse-dot"></span>
+                                <span id="ext-connection-text">Manifest V3 Ready</span>
+                            </div>
+                            <span class="extension-tag">v1.4.0 Turbo</span>
+                        </div>
+
+                        <h3 class="extension-headline">Fast 30-Second Browser Setup</h3>
+                        <p class="extension-desc">
+                            Click your browser below — Savitar opens its Extensions page and copies the clean folder path to your clipboard automatically.
+                        </p>
+
+                        <div class="ext-path-box">
+                            <input type="text" id="ext-folder-path-input" class="ext-path-input" readonly value="Resolving Savitar-Extension path..." aria-label="Savitar Extension folder path">
+                            <button type="button" class="btn btn-secondary ext-copy-btn" id="btn-copy-extension-path">Copy Path</button>
+                        </div>
+
+                        <div class="ext-browser-launchers" id="ext-browser-launchers">
+                            <button type="button" class="btn btn-primary ext-browser-btn" data-browser="chrome">Open Chrome Extensions</button>
+                            <button type="button" class="btn btn-secondary ext-browser-btn" data-browser="edge">Open Edge Extensions</button>
+                            <button type="button" class="btn btn-secondary ext-browser-btn" data-browser="brave">Open Brave Extensions</button>
+                        </div>
+
+                        <div class="extension-steps-list">
+                            <div class="ext-step">
+                                <div class="step-num">1</div>
+                                <div class="step-body">
+                                    <div class="step-title">Open Browser Extensions Page</div>
+                                    <div class="step-desc">Click <strong class="text-accent">Chrome / Edge / Brave</strong> above — the path auto-copies so you never need to browse folders.</div>
+                                </div>
+                            </div>
+                            <div class="ext-step">
+                                <div class="step-num">2</div>
+                                <div class="step-body">
+                                    <div class="step-title">Turn ON Developer Mode</div>
+                                    <div class="step-desc">Flip the <strong>Developer mode</strong> switch in the top-right corner of the extensions tab.</div>
+                                </div>
+                            </div>
+                            <div class="ext-step">
+                                <div class="step-num">3</div>
+                                <div class="step-body">
+                                    <div class="step-title">Load Unpacked (<code class="ext-code">Ctrl + V</code>) or Drag &amp; Drop</div>
+                                    <div class="step-desc">Click <strong>Load unpacked</strong>, press <code class="ext-code">Ctrl + V</code> then <code class="ext-code">Enter</code> — or drag the highlighted <code class="ext-code">Savitar-Extension</code> folder directly onto the browser tab.</div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="ext-install-footer">
+                            <div style="display: inline-flex; gap: 8px; flex-wrap: wrap;">
+                                <button type="button" class="btn btn-secondary btn-open-extension-folder" style="display: inline-flex; align-items: center; gap: 6px; font-size: 13px;">
+                                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                        <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+                                    </svg>
+                                    <span>Highlight Folder</span>
+                                </button>
+                                <button type="button" class="btn btn-secondary btn-save-extension-desktop" style="display: inline-flex; align-items: center; gap: 6px; font-size: 13px;">
+                                    <span>Save to Desktop</span>
+                                </button>
+                            </div>
+                            <span class="ext-tip">Works with Chrome, Microsoft Edge, Brave, Opera, Vivaldi</span>
+                        </div>
+                    </div>
+
+                    <!-- Right: Live Real Screenshot Preview -->
+                    <div class="extension-preview-card">
+                        <div class="ext-preview-header">
+                            <div class="ext-preview-dots">
+                                <span></span><span></span><span></span>
+                            </div>
+                            <div class="ext-preview-title">
+                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                                    <polygon points="23 7 16 12 23 17 23 7"/>
+                                    <rect x="1" y="5" width="15" height="14" rx="2" ry="2"/>
+                                </svg>
+                                <span>Live YouTube Player Preview</span>
+                            </div>
+                            <span class="ext-live-pill">● In-Action</span>
+                        </div>
+
+                        <div class="ext-preview-frame">
+                            <img src="/static/extension_live_preview.png" alt="Savitar Video Grabber on YouTube Player" class="ext-preview-img" loading="lazy" />
+                            <div class="ext-preview-overlay">
+                                <div class="ext-preview-badge">
+                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+                                        <polyline points="20 6 9 17 4 12"/>
+                                    </svg>
+                                    <span>Real Software Capture • Draggable Floating Pill Bar</span>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="ext-preview-caption">
+                            <div class="caption-item">
+                                <span class="caption-dot"></span>
+                                <span><strong>Draggable Grip:</strong> Drag <code>⋮⋮</code> anywhere over the video player</span>
+                            </div>
+                            <div class="caption-item">
+                                <span class="caption-dot"></span>
+                                <span><strong>Instant Ladder:</strong> 4K, 1440p, 1080p, 720p, 480p, 360p & MP3 extracted in 0ms</span>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Bottom: 4 Key Extension Capabilities -->
+                <div class="extension-features-grid">
+                    <div class="ext-feature-card">
+                        <div class="ext-feat-icon-box" style="background: rgba(0, 229, 255, 0.12); color: #00e5ff;">
+                            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <polyline points="5 9 2 12 5 15"/>
+                                <polyline points="9 5 12 2 15 5"/>
+                                <polyline points="15 19 12 22 9 19"/>
+                                <polyline points="19 9 22 12 19 15"/>
+                                <line x1="2" y1="12" x2="22" y2="12"/>
+                                <line x1="12" y1="2" x2="12" y2="22"/>
+                            </svg>
+                        </div>
+                        <h4>Repositionable Floating Pill</h4>
+                        <p>Move the download bar anywhere on video frames. Saved automatically to browser storage so your preferred layout stays locked.</p>
+                    </div>
+
+                    <div class="ext-feature-card">
+                        <div class="ext-feat-icon-box" style="background: rgba(16, 185, 129, 0.12); color: #10b981;">
+                            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+                            </svg>
+                        </div>
+                        <h4>0ms IDM-Speed Sniffing</h4>
+                        <p>Direct in-page player response sniffer intercepts raw streams instantly without waiting for command-line subprocesses.</p>
+                    </div>
+
+                    <div class="ext-feature-card">
+                        <div class="ext-feat-icon-box" style="background: rgba(168, 85, 247, 0.12); color: #c084fc;">
+                            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                            </svg>
+                        </div>
+                        <h4>16-Thread Turbo Hand-off</h4>
+                        <p>One click dispatches downloads directly to Savitar Desktop's multi-stream segmented engine and aria2c acceleration.</p>
+                    </div>
+
+                    <div class="ext-feature-card">
+                        <div class="ext-feat-icon-box" style="background: rgba(245, 158, 11, 0.12); color: #f59e0b;">
+                            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                                <circle cx="12" cy="12" r="10"/>
+                                <line x1="12" y1="8" x2="12" y2="12"/>
+                                <line x1="12" y1="16" x2="12.01" y2="16"/>
+                            </svg>
+                        </div>
+                        <h4>Clean Auto-Reset</h4>
+                        <p>Popovers close and states reset cleanly when switching videos, navigating playlists, or clicking outside. Zero screen clutter.</p>
+                    </div>
+                </div>
+            </div>
+        </div>
+
         <!-- ━━ PAGE: UPCOMING UPDATES ━━ -->
         <div class="page" id="page-upcoming">
             <div class="page-header">
@@ -827,6 +1024,27 @@
                     </div>
                 </div>
 
+                <!-- Browser Extension -->
+                <div class="settings-section">
+                    <h3 class="settings-section-title">Browser Extension</h3>
+                    <div class="settings-card">
+                        <div class="setting-row">
+                            <div class="setting-info">
+                                <label>Savitar Video Grabber (Chrome / Edge / Brave)</label>
+                                <p>Sniff video streams on web pages with an IDM-style floating download bar, 0ms instant analysis, and 1-click grabber.</p>
+                            </div>
+                            <div class="setting-control" style="display: flex; gap: 8px;">
+                                <button type="button" class="btn btn-secondary btn-open-extension-folder" id="btn-open-extension-folder" style="display: inline-flex; align-items: center; gap: 6px; padding: 7px 14px; font-size: 12px; font-weight: 600;">
+                                    <span>📁 Open Folder</span>
+                                </button>
+                                <button type="button" class="btn btn-primary" data-navigate="extension" style="display: inline-flex; align-items: center; gap: 6px; padding: 7px 14px; font-size: 12px; font-weight: 600;">
+                                    <span>View Guide & Preview →</span>
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
                 <!-- Download Quality -->
                 <div class="settings-section">
                     <h3 class="settings-section-title">Download Quality</h3>
@@ -838,9 +1056,9 @@
                             </div>
                             <div class="setting-control wide">
                                 <select id="setting-preferred-quality" class="setting-select">
-                                    <option value="max" selected>⚡ Max Enhanced (Highest Resolution, 60fps/HDR)</option>
+                                    <option value="1080p" selected>1080p Full HD (Default)</option>
+                                    <option value="max">⚡ Max Enhanced (Highest Resolution, 60fps/HDR)</option>
                                     <option value="best">Best Available (Auto Best Quality)</option>
-                                    <option value="1080p">1080p Full HD</option>
                                     <option value="720p">720p HD</option>
                                     <option value="480p">480p SD</option>
                                     <option value="360p">360p Low</option>
@@ -947,7 +1165,7 @@
                     </div>
                     <h2>Savitar</h2>
                     <p>Your Fastest Video Downloader</p>
-                    <span class="version-tag" id="about-version">v2026.08</span>
+                    <span class="version-tag" id="about-version">v1.1.0</span>
                 </div>
 
                 <div class="about-grid">
@@ -1001,7 +1219,7 @@
                             <span class="contact-action-btn">Send Email</span>
                         </div>
 
-                        <div class="support-contact-item" onclick="window.open('https://wa.me/923100179158')">
+                        <div class="support-contact-item" onclick="window.open('https://wa.me/923417972691')">
                             <div class="contact-item-icon phone-icon">
                                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                                     <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/>
@@ -1009,7 +1227,7 @@
                             </div>
                             <div class="contact-item-details">
                                 <span class="contact-label">WhatsApp Support</span>
-                                <span class="contact-value">+92 310 0179158</span>
+                                <span class="contact-value">+92 341 7972691</span>
                             </div>
                             <span class="contact-action-btn">WhatsApp</span>
                         </div>
@@ -1037,7 +1255,7 @@
                     <div class="about-link-row">
                         <span>Application</span>
                         <div class="about-app-update-wrap">
-                            <span class="about-version-text" id="about-app-version">v1.0.0</span>
+                            <span class="about-version-text" id="about-app-version">v1.1.0</span>
                             <button class="about-check-update-btn" id="btn-check-app-update" type="button" title="Check GitHub for newer releases">
                                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>
                                 <span>Check for Updates</span>

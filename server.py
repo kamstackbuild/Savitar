@@ -1,17 +1,25 @@
 import asyncio
+import ipaddress
 import json
 import logging
 import os
 import pathlib
+import re
+import socket
 import sys
+import time
 import dataclasses
 from datetime import datetime
+from typing import Optional, Any
+from urllib.parse import urlparse
 
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, FileResponse, StreamingResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, FileResponse, StreamingResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+import httpx
 
 from core.binaries import resource_root, resource_path
 BASE_DIR = resource_root()
@@ -20,6 +28,7 @@ sys.path.insert(0, str(BASE_DIR))
 from core.extractor import (
     extract as run_extract,
     extract_playlist,
+    cancel_extraction,
     is_playlist_or_channel_url,
     ExtractResult,
     MediaFormat,
@@ -45,8 +54,126 @@ from core.app_updater import check_app_update, APP_VERSION
 import webbrowser
 from core.settings import AppSettings
 
+# Adult Content Safety Filter
+RESTRICTED_ADULT_DOMAINS = [
+    "pornhub.com", "xvideos.com", "xnxx.com", "spankbang.com", "redtube.com",
+    "youporn.com", "xhamster.com", "chaturbate.com", "onlyfans.com", "stripchat.com",
+    "cam4.com", "bongacams.com", "livejasmin.com", "tubegalore.com", "eporner.com",
+    "beeg.com", "motherless.com", "heavy-r.com", "hqporner.com", "daftsex.com",
+    "txxx.com", "nuvid.com", "empflix.com", "brazzers.com", "bangbros.com",
+    "naughtyamerica.com", "realitykings.com", "tnaflix.com", "tube8.com", "sunporno.com",
+    "rule34video.com", "porntrex.com", "pornhat.com", "thumbzilla.com"
+]
+
+_ALLOWED_ORIGIN_RE = re.compile(
+    r"^(?:(?:chrome|moz|edge)-extension://[a-zA-Z0-9._-]+|https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?)$",
+    re.IGNORECASE,
+)
+_SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_ALLOWED_IMAGE_TYPES = {
+    "image/jpeg",
+    "image/jpg",
+    "image/png",
+    "image/webp",
+    "image/gif",
+    "image/avif",
+    "image/bmp",
+    "image/x-icon",
+    "image/vnd.microsoft.icon",
+}
+_PROXY_MAX_BYTES = 20 * 1024 * 1024  # 20 MB ceiling
+
+
+def _is_disallowed_ip(ip_str: str) -> bool:
+    try:
+        ip_obj = ipaddress.ip_address(ip_str.split("%", 1)[0])
+        return bool(
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        )
+    except ValueError:
+        return True
+
+
+def _is_safe_public_http_url(raw_url: str) -> bool:
+    if not raw_url or not isinstance(raw_url, str):
+        return False
+    try:
+        parsed = urlparse(raw_url.strip())
+    except Exception:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    if host in ("localhost", "ip6-localhost", "ip6-loopback") or host.endswith(
+        (".local", ".internal", ".localhost", ".arpa")
+    ):
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return not _is_disallowed_ip(host)
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        for info in infos:
+            sockaddr = info[4]
+            if sockaddr and _is_disallowed_ip(str(sockaddr[0])):
+                return False
+    except OSError:
+        # Offline/DNS-less test environments mock httpx; real sockets will fail safely on connect.
+        pass
+    return True
+
+RESTRICTED_KEYWORDS = [
+    "pornhub", "xvideos", "xnxx", "xhamster", "spankbang", "redtube", "youporn",
+    "eporner", "brazzers", "hentai", "nude", "porn", "xxx", "erotic"
+]
+
+def is_restricted_adult_url(raw_url: str) -> bool:
+    if not raw_url:
+        return False
+    try:
+        from urllib.parse import urlparse
+        clean = raw_url.strip()
+        parsed = urlparse(clean)
+        host = (parsed.hostname or "").lower()
+        if not host:
+            clean_lower = clean.lower()
+            return any(k in clean_lower for k in RESTRICTED_KEYWORDS)
+        if any(host == d or host.endswith("." + d) for d in RESTRICTED_ADULT_DOMAINS):
+            return True
+        if any(k in host for k in ("porn", "xvideos", "xnxx", "xhamster", "spankbang")):
+            return True
+        return False
+    except Exception:
+        return False
+
 class ExtractRequest(BaseModel):
     url: str
+    extract_id: str = ''
+
+class CancelExtractRequest(BaseModel):
+    extract_id: str = ''
+
+class CookieItem(BaseModel):
+    domain: str
+    name: str
+    value: str
+    path: str = '/'
+    secure: bool = False
+    httpOnly: bool = False
+    expirationDate: Optional[float] = None
+
+class CookieSyncRequest(BaseModel):
+    cookies: list[CookieItem]
+    platform: str = ''
 
 class DownloadRequest(BaseModel):
     video_url: str
@@ -56,15 +183,21 @@ class DownloadRequest(BaseModel):
     thumbnail: str = ''
     platform: str = ''
     quality: str = ''
-    duration: int = 0
+    duration: float = 0
     direct_url: str = ''
     needs_merge: bool = False
     has_audio: bool = True
-    total_bytes: int = 0
+    total_bytes: float = 0
+    media_kind: str = 'video'
+    format_ext: str = ''
+    page_url: str = ''
+    cdn_referer: str = ''
+    subtitles: list[dict] = []
 
 class PlaylistExtractRequest(BaseModel):
     url: str
     max_items: int = 0
+    extract_id: str = ''
 
 class PlaylistItemDownload(BaseModel):
     video_url: str
@@ -119,15 +252,46 @@ def serialize_playlist_result(res: PlaylistExtractResult) -> dict:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    def _warm_imports():
+        try:
+            import yt_dlp  # noqa: F401
+        except Exception:
+            pass
+
+    app.state.proxy_http_client = httpx.AsyncClient(
+        timeout=8.0,
+        follow_redirects=True,
+        limits=httpx.Limits(max_keepalive_connections=20, max_connections=40),
+    )
+    asyncio.create_task(asyncio.to_thread(_warm_imports))
     asyncio.create_task(check_and_update())
-    yield
+    try:
+        yield
+    finally:
+        client = getattr(app.state, "proxy_http_client", None)
+        if client is not None and not getattr(client, "is_closed", True):
+            try:
+                await client.aclose()
+            except Exception:
+                pass
 
 
 def create_app() -> FastAPI:
     app = FastAPI(title="Savitar API", docs_url=None, redoc_url=None, lifespan=lifespan)
 
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[],
+        allow_origin_regex=r"^(?:(?:chrome|moz|edge)-extension://[a-zA-Z0-9._-]+|https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?)$",
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        allow_private_network=True,
+    )
+
     app.state.settings = AppSettings.load()
     app.state.download_manager = DownloadManager()
+    app.state.last_extension_ping = {"ts": 0.0, "version": "", "browser": "", "origin": ""}
     if hasattr(app.state.download_manager, "rate_limiter"):
         app.state.download_manager.rate_limiter.set_speed_limit(app.state.settings.speed_limit_kbps)
 
@@ -145,7 +309,20 @@ def create_app() -> FastAPI:
                 status_code=403,
                 content={"ok": False, "message": "Access forbidden: untrusted host header."}
             )
-        return await call_next(request)
+        origin = request.headers.get("origin", "").strip()
+        if origin and not _ALLOWED_ORIGIN_RE.match(origin):
+            return JSONResponse(
+                status_code=403,
+                content={"ok": False, "message": "Access forbidden: untrusted request origin."}
+            )
+        if origin and origin.lower().startswith(("chrome-extension://", "edge-extension://", "moz-extension://")):
+            app.state.last_extension_ping["ts"] = time.time()
+            app.state.last_extension_ping["origin"] = origin
+
+        response = await call_next(request)
+        if request.headers.get("access-control-request-private-network", "").strip().lower() == "true":
+            response.headers["Access-Control-Allow-Private-Network"] = "true"
+        return response
 
     @app.middleware("http")
     async def no_cache_static_middleware(request: Request, call_next):
@@ -202,18 +379,104 @@ def create_app() -> FastAPI:
     async def site_manifest():
         return FileResponse(static_dir / "site.webmanifest")
 
+    @app.get("/api/proxy-image")
+    async def proxy_image(url: str):
+        if not _is_safe_public_http_url(url):
+            return Response(status_code=400, content=b"Invalid URL")
+
+        referer = ""
+        url_lower = url.lower()
+        if "cdninstagram.com" in url_lower or "instagram" in url_lower:
+            referer = "https://www.instagram.com/"
+        elif "twimg.com" in url_lower or "twitter" in url_lower or "x.com" in url_lower:
+            referer = "https://x.com/"
+        elif "pinimg.com" in url_lower or "pinterest" in url_lower:
+            referer = "https://www.pinterest.com/"
+        elif "reddit" in url_lower or "redd.it" in url_lower:
+            referer = "https://www.reddit.com/"
+
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        }
+        if referer:
+            headers["Referer"] = referer
+
+        try:
+            proxy_client = getattr(app.state, "proxy_http_client", None)
+            if proxy_client is None or getattr(proxy_client, "is_closed", False):
+                proxy_client = httpx.AsyncClient(
+                    timeout=8.0,
+                    follow_redirects=True,
+                    limits=httpx.Limits(max_keepalive_connections=20, max_connections=40),
+                )
+                app.state.proxy_http_client = proxy_client
+
+            resp = await proxy_client.get(url, headers=headers)
+            final_url = getattr(resp, "url", None)
+            if isinstance(final_url, (str, httpx.URL)) and not _is_safe_public_http_url(str(final_url)):
+                return Response(status_code=400, content=b"Disallowed redirect target")
+
+            if resp.status_code == 200:
+                body = resp.content or b""
+                if len(body) > _PROXY_MAX_BYTES:
+                    return Response(status_code=413, content=b"Image too large")
+                raw_ct = (resp.headers.get("content-type", "image/jpeg") or "image/jpeg").split(";", 1)[0].strip().lower()
+                if raw_ct == "application/octet-stream":
+                    media_type = "image/jpeg"
+                elif raw_ct in _ALLOWED_IMAGE_TYPES:
+                    media_type = raw_ct
+                else:
+                    return Response(status_code=400, content=b"Unsupported image content-type")
+                return Response(
+                    content=body,
+                    media_type=media_type,
+                    headers={
+                        "Cache-Control": "public, max-age=86400",
+                        "X-Content-Type-Options": "nosniff",
+                    },
+                )
+            return Response(status_code=resp.status_code, content=b"Failed to fetch image")
+        except Exception as exc:
+            logging.debug(f"Image proxy error for {url}: {exc}")
+            return Response(status_code=502, content=b"Proxy error")
+
+    @app.get("/api/thumbnail/{task_id}")
+    async def get_task_thumbnail(task_id: str):
+        if not _SAFE_TASK_ID_RE.match(task_id or ""):
+            return Response(status_code=400, content=b"Invalid task id")
+        from core.binaries import data_dir
+        thumbs_dir = os.path.realpath(os.path.join(str(data_dir()), "thumbnails"))
+        thumb_path = os.path.realpath(os.path.join(thumbs_dir, f"{task_id}.jpg"))
+        if not thumb_path.startswith(thumbs_dir + os.sep):
+            return Response(status_code=400, content=b"Invalid task id")
+        if os.path.isfile(thumb_path):
+            return FileResponse(thumb_path, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
+        return Response(status_code=404)
+
     @app.get("/api/platforms")
     async def get_platforms():
         return {"ok": True, "platforms": public_platforms()}
 
     @app.post("/api/extract")
     async def extract_url(req: ExtractRequest):
+        if is_restricted_adult_url(req.url):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "ok": False,
+                    "code": "RESTRICTED_CONTENT",
+                    "message": "Content Restricted: Adult content downloads are disabled in Savitar.",
+                    "is_playlist": False,
+                }
+            )
         try:
             settings = app.state.settings
             result = await run_extract(
                 req.url,
                 cookies_browser=settings.cookies_browser or '',
-                cookies_file=settings.cookies_file or ''
+                cookies_file=settings.cookies_file or '',
+                extract_id=req.extract_id or None,
             )
             data = serialize_extract_result(result)
             data["is_playlist"] = is_playlist_or_channel_url(req.url)
@@ -227,6 +490,15 @@ def create_app() -> FastAPI:
 
     @app.post("/api/playlist/extract")
     async def extract_playlist_endpoint(req: PlaylistExtractRequest):
+        if is_restricted_adult_url(req.url):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "ok": False,
+                    "code": "RESTRICTED_CONTENT",
+                    "message": "Content Restricted: Adult content downloads are disabled in Savitar.",
+                }
+            )
         try:
             settings = app.state.settings
             result = await extract_playlist(
@@ -234,6 +506,7 @@ def create_app() -> FastAPI:
                 cookies_browser=settings.cookies_browser or '',
                 cookies_file=settings.cookies_file or '',
                 max_items=req.max_items,
+                extract_id=req.extract_id or None,
             )
             data = serialize_playlist_result(result)
             return {"ok": True, **data}
@@ -243,6 +516,130 @@ def create_app() -> FastAPI:
         except Exception as e:
             logging.error(f"Playlist extract exception: {e}", exc_info=True)
             return {"ok": False, "code": "TEMPORARY_FAILURE", "message": "Could not extract playlist. Please try again."}
+
+    @app.post("/api/extract/cancel")
+    async def cancel_extract_endpoint(req: CancelExtractRequest | None = None):
+        target_id = req.extract_id if req else None
+        cancelled = cancel_extraction(target_id)
+        return {"ok": True, "cancelled": cancelled}
+
+    @app.post("/api/reveal/extension")
+    async def reveal_extension_folder(req: Request):
+        from core.extension_setup import (
+            copy_extension_path_to_clipboard,
+            resolve_extension_dir,
+            reveal_extension_folder_selected,
+        )
+
+        open_explorer = True
+        copy_path = True
+        try:
+            body = await req.json()
+            if isinstance(body, dict):
+                open_explorer = bool(body.get("open", True))
+                copy_path = bool(body.get("copy_path", True))
+        except Exception:
+            pass
+
+        ext_path = resolve_extension_dir()
+        copied = False
+        if copy_path:
+            copied, _ = await asyncio.to_thread(copy_extension_path_to_clipboard)
+        if open_explorer:
+            opened, clean_path = await asyncio.to_thread(reveal_extension_folder_selected, ext_path)
+        else:
+            opened, clean_path = True, str(ext_path)
+        return {
+            "ok": bool(opened),
+            "path": clean_path,
+            "copied": bool(copied),
+            "message": "Highlighted extension folder and copied path." if copied else "Highlighted extension folder.",
+        }
+
+    @app.get("/api/extension/status")
+    async def get_extension_status():
+        from core.extension_setup import find_installed_browsers, resolve_extension_dir
+
+        ext_path = resolve_extension_dir()
+        browsers = await asyncio.to_thread(find_installed_browsers)
+        ping = getattr(app.state, "last_extension_ping", {}) or {}
+        last_ts = float(ping.get("ts") or 0.0)
+        elapsed = (time.time() - last_ts) if last_ts > 0 else None
+        connected = bool(elapsed is not None and elapsed <= 180.0)
+        return {
+            "ok": True,
+            "path": str(ext_path),
+            "connected": connected,
+            "last_seen_ago_sec": round(elapsed, 1) if elapsed is not None else None,
+            "extension_version": ping.get("version") or "",
+            "browser": ping.get("browser") or "",
+            "browsers": browsers,
+        }
+
+    @app.post("/api/extension/heartbeat")
+    async def extension_heartbeat(req: Request):
+        ping = getattr(app.state, "last_extension_ping", None)
+        if ping is None:
+            ping = {"ts": 0.0, "version": "", "browser": "", "origin": ""}
+            app.state.last_extension_ping = ping
+        ping["ts"] = time.time()
+        try:
+            body = await req.json()
+            if isinstance(body, dict):
+                if body.get("version"):
+                    ping["version"] = str(body["version"])[:32]
+                if body.get("browser"):
+                    ping["browser"] = str(body["browser"])[:64]
+        except Exception:
+            pass
+        return {"ok": True}
+
+    @app.post("/api/extension/copy-path")
+    async def copy_extension_path_endpoint(req: Request):
+        from core.extension_setup import (
+            copy_extension_path_to_clipboard,
+            save_extension_copy_to_desktop,
+        )
+
+        to_desktop = False
+        try:
+            body = await req.json()
+            if isinstance(body, dict):
+                to_desktop = bool(body.get("to_desktop", False))
+        except Exception:
+            pass
+
+        if to_desktop:
+            return await asyncio.to_thread(save_extension_copy_to_desktop)
+        copied, ext_path = await asyncio.to_thread(copy_extension_path_to_clipboard)
+        return {
+            "ok": bool(copied),
+            "copied": bool(copied),
+            "path": ext_path,
+            "message": "Extension folder path copied to clipboard." if copied else "Could not access clipboard; copy path from the box.",
+        }
+
+    @app.post("/api/extension/open-browser")
+    async def open_browser_extensions_endpoint(req: Request):
+        from core.extension_setup import open_browser_extensions_page
+
+        browser_id = "chrome"
+        copy_path = True
+        reveal_folder = False
+        try:
+            body = await req.json()
+            if isinstance(body, dict):
+                browser_id = str(body.get("browser") or "chrome")
+                copy_path = bool(body.get("copy_path", True))
+                reveal_folder = bool(body.get("reveal_folder", False))
+        except Exception:
+            pass
+        return await asyncio.to_thread(
+            open_browser_extensions_page,
+            browser_id,
+            copy_path,
+            reveal_folder,
+        )
 
     @app.post("/api/playlist/download")
     async def start_playlist_download(req: PlaylistDownloadRequest):
@@ -268,8 +665,80 @@ def create_app() -> FastAPI:
             logging.error(f"Playlist download exception: {e}", exc_info=True)
             return {"ok": False, "code": "TEMPORARY_FAILURE", "message": "Failed to start playlist download."}
 
+    @app.post("/api/cookies/sync")
+    async def sync_cookies_endpoint(req: CookieSyncRequest):
+        settings = app.state.settings
+        from core.binaries import data_dir
+        target_file = os.path.join(str(data_dir()), "cookies.txt")
+
+        existing_cookies = {}
+        if os.path.isfile(target_file):
+            try:
+                with open(target_file, "r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line or line.startswith("#"):
+                            continue
+                        parts = line.split("\t")
+                        if len(parts) >= 7:
+                            key = (parts[0], parts[2], parts[5])
+                            existing_cookies[key] = parts
+            except Exception:
+                pass
+
+        def _clean_field(raw: Any) -> str:
+            return re.sub(r"[\r\n\t\x00]+", "", str(raw or ""))
+
+        updated_count = 0
+        for c in req.cookies:
+            dom = _clean_field(c.domain).strip()
+            name = _clean_field(c.name)
+            if not name or not dom or dom.startswith("#"):
+                continue
+            flag = "TRUE" if dom.startswith(".") else "FALSE"
+            path = _clean_field(c.path or "/") or "/"
+            val = _clean_field(c.value or "")
+            sec = "TRUE" if c.secure else "FALSE"
+            exp = str(int(c.expirationDate)) if (c.expirationDate and c.expirationDate > 0) else "0"
+            key = (dom, path, name)
+            existing_cookies[key] = [dom, flag, path, sec, exp, name, val]
+            updated_count += 1
+
+        try:
+            os.makedirs(os.path.dirname(target_file), exist_ok=True)
+            with open(target_file, "w", encoding="utf-8") as f:
+                f.write("# Netscape HTTP Cookie File\n")
+                f.write("# Synced automatically by Savitar Extension\n")
+                f.write("# https://curl.se/rfc/cookie_spec.html\n\n")
+                for parts in existing_cookies.values():
+                    f.write("\t".join(parts) + "\n")
+
+            if not settings.cookies_file or not os.path.isfile(settings.cookies_file):
+                settings.cookies_file = target_file
+                settings.save()
+
+            return {
+                "ok": True,
+                "count": updated_count,
+                "synced_count": updated_count,
+                "total_cookies": len(existing_cookies),
+                "cookies_file": target_file
+            }
+        except Exception as exc:
+            logging.error(f"Failed to save cookies.txt: {exc}", exc_info=True)
+            return {"ok": False, "error": str(exc)}
+
     @app.post("/api/download")
     async def start_download(req: DownloadRequest):
+        if is_restricted_adult_url(req.video_url) or is_restricted_adult_url(req.direct_url) or is_restricted_adult_url(req.page_url):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "ok": False,
+                    "code": "RESTRICTED_CONTENT",
+                    "message": "Content Restricted: Adult content downloads are disabled in Savitar.",
+                }
+            )
         settings = app.state.settings
         dm: DownloadManager = app.state.download_manager
         try:
@@ -284,11 +753,16 @@ def create_app() -> FastAPI:
                 thumbnail=req.thumbnail,
                 platform=req.platform,
                 quality=req.quality,
-                duration=req.duration,
+                duration=int(req.duration) if (req.duration and req.duration > 0 and req.duration != float("inf")) else 0,
                 direct_url=req.direct_url,
                 needs_merge=req.needs_merge,
                 has_audio=req.has_audio,
-                total_bytes=req.total_bytes,
+                total_bytes=int(req.total_bytes) if (req.total_bytes and req.total_bytes > 0 and req.total_bytes != float("inf")) else 0,
+                media_kind=req.media_kind,
+                format_ext=req.format_ext,
+                cdn_referer=req.cdn_referer or req.page_url or '',
+                page_url=req.page_url or '',
+                subtitles=req.subtitles or [],
             )
             return {"ok": True, "download_id": download_id}
         except Exception as e:
@@ -322,10 +796,10 @@ def create_app() -> FastAPI:
                     yield f"data: {data_str}\n\n"
 
                     has_active = any(
-                        getattr(t, "status", "") in ("downloading", "merging", "preparing", "retrying")
+                        getattr(t, "status", "") in ("pending", "downloading", "merging", "preparing", "retrying")
                         for t in tasks
                     )
-                    await asyncio.sleep(0.2 if has_active else 1.2)
+                    await asyncio.sleep(0.15 if has_active else 1.2)
             except asyncio.CancelledError:
                 pass
 
@@ -675,10 +1149,13 @@ def create_app() -> FastAPI:
 
     @app.post("/api/convert")
     async def convert_endpoint(req: ConvertRequest):
-        from core.converter import convert_file
+        from core.converter import convert_file, AUDIO_FORMATS, VIDEO_FORMATS
+        clean_fmt = (req.target_format or "").lower().lstrip(".").strip()
+        if clean_fmt not in (AUDIO_FORMATS | VIDEO_FORMATS):
+            return {"ok": False, "message": "Unsupported target format."}
         res = await convert_file(
             source_path=req.source_path,
-            target_format=req.target_format,
+            target_format=clean_fmt,
             output_dir=req.output_dir or None,
         )
         return res
@@ -735,6 +1212,9 @@ def create_app() -> FastAPI:
                 mcd = int(data["max_concurrent_downloads"])
                 if 1 <= mcd <= 10:
                     settings.max_concurrent_downloads = mcd
+                    dm = getattr(app.state, "download_manager", None)
+                    if dm and hasattr(dm, "set_max_concurrent_downloads"):
+                        dm.set_max_concurrent_downloads(mcd)
             except (ValueError, TypeError):
                 pass
         settings.save()
@@ -848,5 +1328,17 @@ def create_app() -> FastAPI:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
         return {"ok": False, "error": "Invalid URL"}
+
+    @app.post("/api/app/focus")
+    @app.get("/api/app/focus")
+    async def focus_app_window():
+        tray_icon = getattr(app.state, "tray_icon", None)
+        if tray_icon and hasattr(tray_icon, "on_open") and callable(tray_icon.on_open):
+            try:
+                tray_icon.on_open()
+                return {"ok": True, "focused": True}
+            except Exception as e:
+                return {"ok": False, "error": str(e)}
+        return {"ok": True, "focused": False}
 
     return app

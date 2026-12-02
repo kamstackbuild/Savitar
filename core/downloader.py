@@ -22,22 +22,99 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 import uuid
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
 
 import httpx
 
-from .binaries import app_dir, aria2c_path, data_dir, ffmpeg_dir, js_runtime_argv, popen_kwargs, ytdlp_argv
+from . import binaries as _binaries
+from .binaries import app_dir, aria2c_path, data_dir, ffmpeg_dir, js_runtime_argv, popen_kwargs, ytdlp_argv, ytdlp_cache_dir
 from .platforms import cdn_referer_for_host, find_platform, platform_folder_name
 from .segmented import SegmentedDownloader
 from .updater import FFMPEG_WAIT_S, ensure_ffmpeg
 
 logger = logging.getLogger(__name__)
+_ORIG_BINARIES_DATA_DIR = data_dir
+
+
+def _effective_data_dir() -> str:
+    """Resolve data_dir honoring patches on either core.downloader or core.binaries."""
+    if data_dir is not _ORIG_BINARIES_DATA_DIR:
+        return str(data_dir())
+    return str(_binaries.data_dir())
+
+
+# Match intermediate download/merge/subtitle files tied to a specific video stem.
+_TEMP_ARTIFACT_SUFFIX_RE = re.compile(
+    r"^(?:\.f\d+(?:\.[^.]+)?|\.(?:[a-z]{2,3}(?:-[A-Za-z0-9]+)?\.)?(?:vtt|srt|ass|lrc|ttml|sbv)|"
+    r"\.temp(?:\.[^.]+)?|\.(?:part|ytdl|aria2|meta\.json)(?:.*)?)$",
+    re.IGNORECASE,
+)
+
+
+def _safe_temp_task_id(task_id: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", (task_id or "").strip()).strip("._-")
+    return cleaned or "task"
+
+
+def download_temp_root(create: bool = False) -> str:
+    """Return user-cache temp_downloads root (%LOCALAPPDATA%/Savitar/temp_downloads)."""
+    root = os.path.join(_effective_data_dir(), "temp_downloads")
+    if create:
+        os.makedirs(root, exist_ok=True)
+    return root
+
+
+def download_temp_dir(task_id: str = "", create: bool = True) -> str:
+    """Return active temp/merging directory inside user cache temp_downloads."""
+    root = download_temp_root(create=create)
+    target = os.path.join(root, _safe_temp_task_id(task_id)) if task_id else root
+    if create:
+        os.makedirs(target, exist_ok=True)
+    return target
+
+
+def _ensure_hidden_temp_dir(output_dir: str) -> str:
+    """Compatibility helper returning output-scoped .savitar_temp when needed."""
+    temp_dir = os.path.join(output_dir, ".savitar_temp")
+    os.makedirs(temp_dir, exist_ok=True)
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            FILE_ATTRIBUTE_HIDDEN = 0x02
+            attrs = ctypes.windll.kernel32.GetFileAttributesW(str(temp_dir))
+            if attrs != -1 and not (attrs & FILE_ATTRIBUTE_HIDDEN):
+                ctypes.windll.kernel32.SetFileAttributesW(str(temp_dir), attrs | FILE_ATTRIBUTE_HIDDEN)
+        except Exception:
+            pass
+    return temp_dir
+
+
+def _cleanup_savitar_temp_if_empty(temp_or_output_dir: str) -> None:
+    """Remove empty task folder in temp_downloads or empty legacy .savitar_temp."""
+    if not temp_or_output_dir:
+        return
+    norm = os.path.normpath(temp_or_output_dir)
+    base = os.path.basename(norm)
+    if base == ".savitar_temp":
+        target = norm
+    elif "temp_downloads" in norm.lower() and base != "temp_downloads":
+        target = norm
+    else:
+        target = os.path.join(norm, ".savitar_temp")
+    if os.path.isdir(target):
+        try:
+            if not any(os.scandir(target)):
+                os.rmdir(target)
+        except OSError:
+            pass
+
 
 # aria2c connection tuning. 16 connections per server is the practical ceiling
 # most CDNs allow before they start throttling or resetting.
@@ -118,6 +195,17 @@ def _safe_kill_process(proc) -> None:
     """Safely terminate a subprocess and close its open Windows pipe transports."""
     if proc is None:
         return
+    if sys.platform == "win32" and getattr(proc, "pid", None):
+        try:
+            import subprocess
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=3,
+                creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0,
+            )
+        except Exception:
+            pass
     try:
         proc.kill()
     except Exception:
@@ -131,21 +219,26 @@ def _safe_kill_process(proc) -> None:
 
 
 def _clean_quality_tag(task: "DownloadTask") -> str:
-    """Extract a clean quality badge for the filename (e.g. '1080p', '720p', '4K', 'MP3')
+    """Extract a clean quality badge for the filename (e.g. '1080p', '720p', '4K', 'MP3', 'UHD Photo')
     replacing noisy video IDs like [dQw4w9WgXcQ]."""
     q = str(getattr(task, "quality", "") or "").strip()
+    lbl = str(getattr(task, "format_label", "") or "").strip()
+    fid = str(getattr(task, "format_id", "") or "").strip()
+    is_photo = (getattr(task, "media_kind", "") == "image") or any(k in q.lower() or k in lbl.lower() or k in fid.lower() for k in ("photo", "image", "jpg", "png", "webp", "uhd"))
+    if is_photo:
+        if any("uhd" in x.lower() or "orig" in x.lower() or "4k" in x.lower() for x in (q, lbl, fid)):
+            return "UHD Photo"
+        return "Photo"
     if q:
         m = re.search(r'\b(8K|4K|2K|2160p|1440p|1080p|720p|480p|360p|240p|144p|MP3|M4A)\b', q, re.IGNORECASE)
         if m:
             val = m.group(1)
             return val.lower() if val.lower().endswith("p") else val.upper()
-    lbl = str(getattr(task, "format_label", "") or "").strip()
     if lbl:
         m = re.search(r'\b(8K|4K|2K|2160p|1440p|1080p|720p|480p|360p|240p|144p|MP3|M4A)\b', lbl, re.IGNORECASE)
         if m:
             val = m.group(1)
             return val.lower() if val.lower().endswith("p") else val.upper()
-    fid = str(getattr(task, "format_id", "") or "").strip()
     if "mp3" in fid.lower():
         return "MP3"
     m = re.search(r'height<=(\d+)', fid)
@@ -207,6 +300,11 @@ class DownloadTask:
     index: int = 0
     output_dir: str = ""
     queue_position: int = 0
+    media_kind: str = "video"
+    format_ext: str = ""
+    page_url: str = ""
+    cdn_referer: str = ""
+    subtitles: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         d = {k: v for k, v in self.__dict__.items() if not k.startswith("_")}
@@ -279,17 +377,25 @@ class DownloadManager:
         self._copy_counters: dict[str, int] = {}
         self.rate_limiter = TokenBucketRateLimiter()
         self.on_task_completed: Optional[Callable[[DownloadTask], None]] = None
+        self._cached_max_concurrent: Optional[int] = None
         self._load_history()
         self._cleanup_abandoned_temp_files()
         self._update_queue_positions()
 
     @property
     def max_concurrent_downloads(self) -> int:
+        if self._cached_max_concurrent is not None:
+            return self._cached_max_concurrent
         try:
             from core.settings import AppSettings
-            return max(1, min(10, getattr(AppSettings.load(), "max_concurrent_downloads", MAX_CONCURRENT_DOWNLOADS)))
+            val = max(1, min(10, getattr(AppSettings.load(), "max_concurrent_downloads", MAX_CONCURRENT_DOWNLOADS)))
+            self._cached_max_concurrent = val
+            return val
         except Exception:
             return MAX_CONCURRENT_DOWNLOADS
+
+    def set_max_concurrent_downloads(self, val: int) -> None:
+        self._cached_max_concurrent = max(1, min(10, val))
 
     def _update_queue_positions(self) -> None:
         """Update 1-based queue_position for all tasks in _queue, and clear for others."""
@@ -305,26 +411,55 @@ class DownloadManager:
     def _cleanup_abandoned_temp_files(self) -> None:
         """Clean up incomplete temporary download files (.part, .ytdl, etc.) older than 48 hours."""
         try:
-            temp_dir = os.path.join(str(data_dir()), "temp_downloads")
-            if not os.path.isdir(temp_dir):
-                return
+            candidate_dirs: set[str] = set()
+            temp_root = download_temp_root(create=False)
+            if temp_root and os.path.isdir(temp_root):
+                candidate_dirs.add(temp_root)
+                try:
+                    for entry in os.scandir(temp_root):
+                        if entry.is_dir():
+                            candidate_dirs.add(entry.path)
+                except OSError:
+                    pass
+            for t in self._tasks.values():
+                if t.output_dir:
+                    candidate_dirs.add(t.output_dir)
+                    st_dir = os.path.join(t.output_dir, ".savitar_temp")
+                    if os.path.isdir(st_dir):
+                        candidate_dirs.add(st_dir)
+
             now = time.time()
             cutoff = now - (48 * 3600)  # 48 hours
             active_paths = {t.file_path for t in self._tasks.values() if t.status in ACTIVE_STATUSES and t.file_path}
-            for entry in os.scandir(temp_dir):
-                if not entry.is_file():
+            active_ids = {_safe_temp_task_id(t.id) for t in self._tasks.values() if t.status in ACTIVE_STATUSES}
+            for temp_dir in candidate_dirs:
+                if not temp_dir or not os.path.isdir(temp_dir):
                     continue
-                name = entry.name.lower()
-                if any(name.endswith(ext) for ext in (".part", ".ytdl", ".temp", ".aria2", ".meta.json")):
-                    full_path = entry.path
-                    if any(act in full_path for act in active_paths if act):
+                norm_temp = os.path.normpath(temp_dir)
+                base_temp = os.path.basename(norm_temp)
+                is_legacy_hidden = base_temp == ".savitar_temp"
+                in_temp_store = is_legacy_hidden or ("temp_downloads" in norm_temp.lower())
+                if "temp_downloads" in norm_temp.lower() and base_temp != "temp_downloads" and base_temp in active_ids:
+                    continue
+                for entry in os.scandir(temp_dir):
+                    if not entry.is_file():
                         continue
-                    try:
-                        if entry.stat().st_mtime < cutoff:
-                            os.remove(full_path)
-                            logger.info(f"Cleaned up orphaned temporary file: {entry.name}")
-                    except OSError:
-                        pass
+                    name = entry.name.lower()
+                    is_temp = any(name.endswith(ext) for ext in (".part", ".ytdl", ".temp", ".aria2", ".meta.json", ".savitar_moving"))
+                    if in_temp_store and not is_temp:
+                        is_temp = bool(re.search(r"\.(?:f\d+(?:\.[^.]+)?|vtt|srt|ass|lrc|ttml|sbv)$", name))
+                    if is_temp:
+                        full_path = entry.path
+                        if any(act in full_path for act in active_paths if act):
+                            continue
+                        try:
+                            if entry.stat().st_mtime < cutoff:
+                                os.remove(full_path)
+                                logger.info(f"Cleaned up orphaned temporary file: {entry.name}")
+                        except OSError:
+                            pass
+                if in_temp_store and base_temp != "temp_downloads":
+                    _cleanup_savitar_temp_if_empty(temp_dir)
         except Exception as exc:
             logger.debug(f"Temp files cleanup error: {exc}")
 
@@ -366,6 +501,19 @@ class DownloadManager:
                 }
                 task_kwargs["status"] = status
                 task = DownloadTask(**task_kwargs)
+                if (task.title or "").strip().lower() in ("", "youtube", "youtube video", "video", "web video") and task.file_path:
+                    stem = re.sub(r"(\.f\d+)?\.[a-zA-Z0-9]{2,4}$", "", os.path.basename(task.file_path))
+                    stem = re.sub(r"\s*\[[^\]]+\](\s*\(\d+\))?$", "", stem).strip()
+                    if stem and stem.lower() not in ("youtube", "video", "web video"):
+                        task.title = stem
+                if (not task.thumbnail or "yt_1200.png" in task.thumbnail or "youtube.com/img/" in task.thumbnail) and task.video_url:
+                    try:
+                        pu = urlparse(task.video_url)
+                        vid_id = parse_qs(pu.query).get("v", [""])[0]
+                        if vid_id and len(vid_id) == 11:
+                            task.thumbnail = f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg"
+                    except Exception:
+                        pass
                 self._tasks[task.id] = task
         except Exception as exc:
             logger.warning(f"Could not load download history: {exc}")
@@ -465,15 +613,83 @@ class DownloadManager:
         needs_merge: bool = False,
         has_audio: bool = True,
         total_bytes: int = 0,
+        media_kind: str = "video",
+        format_ext: str = "",
+        cdn_referer: str = "",
+        page_url: str = "",
+        subtitles: list[dict] | None = None,
+        **kwargs,
     ) -> str:
         task_id = str(uuid.uuid4())
-        cdn_referer = cdn_referer_for_host(video_url)
+        cdn_referer = cdn_referer or cdn_referer_for_host(video_url)
 
         # Organize downloads by: {Base Downloads Folder} / Savitar / {Platform}
         base_dir = output_dir or os.path.join(os.path.expanduser("~"), "Downloads")
         plat_folder = platform_folder_name(platform or video_url)
         target_dir = os.path.join(base_dir, "Savitar", plat_folder)
         os.makedirs(target_dir, exist_ok=True)
+
+        # Sanitize incoming URLs: reject raw blob: or data: URIs
+        if video_url and (video_url.startswith("blob:") or video_url.startswith("data:")):
+            video_url = direct_url if (direct_url and not direct_url.startswith("blob:")) else ""
+        if direct_url and (direct_url.startswith("blob:") or direct_url.startswith("data:")):
+            direct_url = ""
+
+        # Determine origin webpage URL vs stream URL
+        is_stream_url = _is_manifest_url(direct_url) or any(ext in (direct_url or "").lower() for ext in (".m3u8", ".mpd", ".mp4", ".webm", ".m4v"))
+        is_page_url = not _is_manifest_url(video_url) and not any(ext in (video_url or "").lower() for ext in (".m3u8", ".mpd", ".mp4", ".webm", ".m4v"))
+        effective_page_url = page_url or (video_url if is_page_url else "")
+
+        # If direct_url is an actual HTTP/HTTPS media stream (.m3u8, .mpd, .mp4) and video_url is a webpage,
+        # point video_url to the media stream and use the webpage as the HTTP referer.
+        if direct_url and (direct_url.startswith("http://") or direct_url.startswith("https://")):
+            if is_stream_url and is_page_url and "youtube.com" not in video_url.lower() and "youtu.be" not in video_url.lower():
+                if not cdn_referer:
+                    cdn_referer = cdn_referer_for_host(video_url) or video_url
+                video_url = direct_url
+
+        is_photo = (media_kind == "image") or (format_id and "photo" in format_id.lower()) or (format_label and any(k in format_label.lower() for k in ("photo", "image", "jpg", "png", "webp", "uhd"))) or any(video_url.lower().endswith(e) for e in (".jpg", ".jpeg", ".png", ".webp", ".avif", ".gif")) or any(direct_url.lower().endswith(e) for e in (".jpg", ".jpeg", ".png", ".webp", ".avif", ".gif"))
+        is_direct_media = any(ext in (direct_url or "").lower() for ext in (".mp4", ".webm", ".m4v", ".mkv", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".wav")) or ("tikwm.com" in (direct_url or "").lower()) or ("twimg.com" in (direct_url or "").lower())
+        effective_direct = direct_url if (is_photo or _is_manifest_url(direct_url) or (is_direct_media and has_audio and not needs_merge)) else ""
+        engine = "direct" if is_photo else ("aria2c" if aria2c_path() else "ytdlp")
+
+        # Fast-start metadata backfill from extraction cache if caller (e.g. Chrome extension) passed 0/empty
+        if (not total_bytes or not duration or not thumbnail) and (effective_page_url or video_url):
+            try:
+                from .extractor import get_cached_extract_result
+                cached_meta = get_cached_extract_result(effective_page_url or video_url)
+                if not cached_meta and video_url and video_url != (effective_page_url or video_url):
+                    cached_meta = get_cached_extract_result(video_url)
+                if cached_meta:
+                    if not duration and getattr(cached_meta, "duration_seconds", None):
+                        duration = int(cached_meta.duration_seconds)
+                    if not thumbnail and getattr(cached_meta, "thumbnail", None):
+                        thumbnail = cached_meta.thumbnail
+                    if not total_bytes and getattr(cached_meta, "formats", None):
+                        for fmt in cached_meta.formats:
+                            if getattr(fmt, "format_id", "") == format_id and getattr(fmt, "filesize_bytes", None):
+                                total_bytes = int(fmt.filesize_bytes)
+                                break
+            except Exception:
+                pass
+
+        # Auto-derive real YouTube thumbnail if missing or generic YouTube banner (yt_1200.png)
+        if not thumbnail or "yt_1200.png" in thumbnail or "youtube.com/img/" in thumbnail:
+            yt_u = video_url if ("youtube.com" in (video_url or "").lower() or "youtu.be" in (video_url or "").lower()) else effective_page_url
+            if yt_u and ("youtube.com" in yt_u.lower() or "youtu.be" in yt_u.lower()):
+                try:
+                    pu = urlparse(yt_u)
+                    vid_id = parse_qs(pu.query).get("v", [""])[0]
+                    if not vid_id and "youtu.be" in pu.netloc.lower():
+                        vid_id = pu.path.strip("/").split("/")[0]
+                    elif not vid_id and ("/shorts/" in pu.path or "/embed/" in pu.path):
+                        parts = [x for x in pu.path.split("/") if x]
+                        if len(parts) >= 2:
+                            vid_id = parts[1]
+                    if vid_id and len(vid_id) == 11:
+                        thumbnail = f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg"
+                except Exception:
+                    pass
 
         task = DownloadTask(
             id=task_id,
@@ -488,8 +704,8 @@ class DownloadManager:
             duration=duration,
             total_bytes=total_bytes,
             expected_bytes=total_bytes,
-            engine="aria2c" if aria2c_path() else "ytdlp",
-            direct_url=direct_url if (has_audio and not needs_merge) else "",
+            engine=engine,
+            direct_url=effective_direct,
             needs_merge=needs_merge,
             has_audio=has_audio,
             copy_index=self._next_copy_index(target_dir, title),
@@ -498,6 +714,11 @@ class DownloadManager:
             batch_id=batch_id,
             index=index,
             status="pending",
+            media_kind="image" if is_photo else "video",
+            format_ext=format_ext,
+            page_url=effective_page_url,
+            cdn_referer=cdn_referer,
+            subtitles=subtitles or [],
         )
         task._run_params = (target_dir, cookies_browser, cookies_file, cdn_referer)
         self._tasks[task_id] = task
@@ -752,27 +973,48 @@ class DownloadManager:
         return any(phrase in low for phrase in retryable_phrases)
 
     @staticmethod
-    def _cleanup_partial(file_path: str) -> None:
-        """Remove incomplete temporary download files (.part, .ytdl, etc.) so retries start fresh."""
+    def _cleanup_partial(file_path: str, task_id: str = "") -> None:
+        """Remove incomplete temporary download files (.part, .ytdl, .vtt, .fXXX, etc.) so retries/cancels stay clean."""
+        if task_id:
+            t_task_dir = download_temp_dir(task_id, create=False)
+            if os.path.isdir(t_task_dir):
+                try:
+                    for entry in os.scandir(t_task_dir):
+                        if entry.is_file():
+                            try:
+                                os.remove(entry.path)
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+                _cleanup_savitar_temp_if_empty(t_task_dir)
+
         if not file_path:
             return
-        dirs_to_check = [os.path.dirname(file_path)]
-        try:
-            from .binaries import data_dir
-            t_dir = os.path.join(data_dir(), "temp_downloads")
-            if os.path.isdir(t_dir) and t_dir not in dirs_to_check:
-                dirs_to_check.append(t_dir)
-        except Exception:
-            pass
+        file_dir = os.path.dirname(file_path)
+        dirs_to_check = [file_dir]
+        if os.path.basename(file_dir) == ".savitar_temp":
+            parent_dir = os.path.dirname(file_dir)
+            if parent_dir and parent_dir not in dirs_to_check:
+                dirs_to_check.append(parent_dir)
+        else:
+            st_dir = os.path.join(file_dir, ".savitar_temp")
+            if os.path.isdir(st_dir) and st_dir not in dirs_to_check:
+                dirs_to_check.append(st_dir)
+        t_root = download_temp_root(create=False)
+        if t_root and os.path.isdir(t_root) and t_root not in dirs_to_check:
+            dirs_to_check.append(t_root)
 
         base_name = os.path.basename(file_path)
+        stem = os.path.splitext(re.sub(r"\.f\d+(?=\.[^.]+$|$)", "", base_name, flags=re.IGNORECASE))[0]
         for d in dirs_to_check:
             if not d or not os.path.isdir(d):
                 continue
-            for ext in ("", ".part", ".ytdl", ".temp", ".aria2", ".part.meta.json"):
+            in_temp_dir = os.path.basename(d) == ".savitar_temp" or "temp_downloads" in os.path.normpath(d).lower()
+            for ext in ("", ".part", ".ytdl", ".temp", ".aria2", ".part.meta.json", ".savitar_moving"):
                 if ext == "":
-                    # Only remove naked filename if it's inside the temporary downloads directory
-                    if d != dirs_to_check[0]:
+                    # Only remove naked filename if it's inside a temporary directory
+                    if in_temp_dir:
                         p = os.path.join(d, base_name)
                     else:
                         continue
@@ -783,6 +1025,25 @@ class DownloadManager:
                         os.remove(p)
                 except OSError:
                     pass
+
+            if stem:
+                try:
+                    for entry in os.scandir(d):
+                        if not entry.is_file():
+                            continue
+                        if not entry.name.startswith(stem):
+                            continue
+                        suffix = entry.name[len(stem):]
+                        if _TEMP_ARTIFACT_SUFFIX_RE.match(suffix):
+                            try:
+                                os.remove(entry.path)
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+
+            if os.path.basename(d) == ".savitar_temp":
+                _cleanup_savitar_temp_if_empty(d)
 
     def get_task(self, download_id: str) -> Optional[DownloadTask]:
         return self._tasks.get(download_id)
@@ -1000,7 +1261,7 @@ class DownloadManager:
             _safe_kill_process(proc)
         self._processes.pop(download_id, None)
         if not is_completed:
-            self._cleanup_partial(task.file_path)
+            self._cleanup_partial(task.file_path, task_id=task.id)
         self._release_copy_index(task)
         self._tasks.pop(download_id, None)
         self._save_history()
@@ -1018,7 +1279,10 @@ class DownloadManager:
             if t.status in targets
         ]
         for tid in done:
-            del self._tasks[tid]
+            t = self._tasks.get(tid)
+            if t and t.status in ("failed", "cancelled"):
+                self._cleanup_partial(t.file_path, task_id=t.id)
+            self._tasks.pop(tid, None)
         self._save_history()
         return len(done)
 
@@ -1036,6 +1300,17 @@ class DownloadManager:
         if not incomplete_ids:
             return 0
 
+        purge_dirs: set[str] = set()
+        t_root = download_temp_root(create=False)
+        if t_root and os.path.isdir(t_root):
+            purge_dirs.add(t_root)
+            try:
+                for entry in os.scandir(t_root):
+                    if entry.is_dir():
+                        purge_dirs.add(entry.path)
+            except OSError:
+                pass
+
         for tid in incomplete_ids:
             task = self._tasks.get(tid)
             if not task:
@@ -1047,9 +1322,50 @@ class DownloadManager:
             for proc in self._processes.get(tid, []):
                 _safe_kill_process(proc)
             self._processes.pop(tid, None)
-            self._cleanup_partial(task.file_path)
+            self._cleanup_partial(task.file_path, task_id=task.id)
+            if task.output_dir:
+                purge_dirs.add(task.output_dir)
+                st_dir = os.path.join(task.output_dir, ".savitar_temp")
+                if os.path.isdir(st_dir):
+                    purge_dirs.add(st_dir)
             self._release_copy_index(task)
             self._tasks.pop(tid, None)
+
+        active_paths = {
+            t.file_path for t in self._tasks.values()
+            if t.status in ACTIVE_STATUSES and t.file_path
+        }
+        active_ids = {
+            _safe_temp_task_id(t.id) for t in self._tasks.values()
+            if t.status in ACTIVE_STATUSES
+        }
+        for d in purge_dirs:
+            if not d or not os.path.isdir(d):
+                continue
+            norm_d = os.path.normpath(d)
+            base_d = os.path.basename(norm_d)
+            in_temp_store = base_d == ".savitar_temp" or "temp_downloads" in norm_d.lower()
+            if "temp_downloads" in norm_d.lower() and base_d != "temp_downloads" and base_d in active_ids:
+                continue
+            try:
+                for entry in os.scandir(d):
+                    if not entry.is_file():
+                        continue
+                    low = entry.name.lower()
+                    is_temp = any(low.endswith(ext) for ext in (".part", ".ytdl", ".temp", ".aria2", ".part.meta.json", ".savitar_moving")) or bool(re.search(r"\.part-frag\d+", low))
+                    if in_temp_store and not is_temp:
+                        is_temp = bool(re.search(r"\.(?:f\d+(?:\.[^.]+)?|vtt|srt|ass|lrc|ttml|sbv)$", low))
+                    if is_temp:
+                        if any(act in entry.path for act in active_paths if act):
+                            continue
+                        try:
+                            os.remove(entry.path)
+                        except OSError:
+                            pass
+                if in_temp_store and base_d != "temp_downloads":
+                    _cleanup_savitar_temp_if_empty(d)
+            except OSError:
+                pass
 
         self._queue = deque([entry for entry in self._queue if entry[0].id not in incomplete_ids])
         self._update_queue_positions()
@@ -1078,12 +1394,17 @@ class DownloadManager:
         if selector.startswith("mp3:"):
             audio_mp3 = True
             selector = selector[4:] or "bestaudio/best"
-        elif selector in ("best", "max", ""):
+        elif selector in ("best", "max", "", "hls_stream", "dash_stream", "direct_stream", "hls_best", "preset"):
             selector = "bestvideo+bestaudio/best"
         elif task.needs_merge and "+" not in selector and not selector.startswith("bestaudio"):
             selector = f"{selector}+bestaudio[ext=m4a]/{selector}+bestaudio/{selector}/best"
+        elif "height<=" in selector and "/best" in selector and "/best[height<=" not in selector:
+            m = re.search(r"height<=(\d+)", selector)
+            if m:
+                h = m.group(1)
+                selector = selector.replace("/best", f"/best[height<={h}]/best")
 
-        argv = [*ytdlp_argv(), *js_runtime_argv(), "-f", selector]
+        argv = [*ytdlp_argv(), "--cache-dir", ytdlp_cache_dir(), *js_runtime_argv(), "-f", selector]
         argv += ["--format-sort", "res,vcodec:h264,acodec:m4a"]
 
         host = urlparse(task.video_url).hostname if task.video_url else ""
@@ -1112,23 +1433,22 @@ class DownloadManager:
         else:
             filename_tpl = f"%(title).180B{quality_suffix}{copy_suffix}.%(ext)s"
 
-        temp_dir = os.path.join(data_dir(), "temp_downloads")
-        os.makedirs(temp_dir, exist_ok=True)
+        temp_dir = download_temp_dir(task.id)
 
         argv += [
             "--paths", f"home:{output_dir}",
             "--paths", f"temp:{temp_dir}",
+            "--paths", f"subtitle:{temp_dir}",
             "--newline",
             "--progress",
             "--windows-filenames",
             "--no-playlist",
             "--no-warnings",
             "--no-check-formats",      # Skip redundant format checking — starts download instantly!
-            "--no-write-subs",
             "--no-write-comments",
             "--no-write-thumbnail",
             "--compat-options", "no-youtube-unavailable-videos",
-            "--part",                  # write intermediate parts in temp_dir
+            "--no-part",
             "--no-mtime",
             "--continue",              # resume partial downloads seamlessly
             "--socket-timeout", "15",
@@ -1138,8 +1458,12 @@ class DownloadManager:
             "--retries", "3",
             "--fragment-retries", "5",
             "--retry-sleep", "linear=1::2",    # 1s, 3s, 5s… between retries
-            "--file-access-retries", "3",
+            "--file-access-retries", "10",
             "--concurrent-fragments", str(CONCURRENT_FRAGMENTS),
+            "--write-subs",
+            "--write-auto-subs",
+            "--embed-subs",
+            "--sub-langs", "en.*",
             "--progress-delta", "0.2", # Emit smooth progress updates every 200ms (5x/sec)
             # Rate below which yt-dlp assumes throttling and re-extracts. 100K
             # is above what a genuinely slow link can sustain, which made it
@@ -1194,8 +1518,30 @@ class DownloadManager:
         referer = cdn_referer or cdn_referer_for_host(task.video_url)
         if referer:
             argv += ["--referer", referer]
+            try:
+                p_ref = urlparse(referer)
+                if p_ref.scheme and p_ref.netloc:
+                    argv += ["--add-header", f"Origin: {p_ref.scheme}://{p_ref.netloc}"]
+            except Exception:
+                pass
 
-        argv += ["--", task.video_url]
+        # Clean YouTube single-video URL if it's not a batch/playlist download
+        target_url = task.video_url
+        if "googlevideo.com" in target_url and getattr(task, "page_url", "") and "youtube" in task.page_url:
+            target_url = task.page_url
+        if not getattr(task, "playlist_id", None) and ("youtube.com" in target_url.lower() or "youtu.be" in target_url.lower()):
+            try:
+                p = urlparse(target_url)
+                qs = parse_qs(p.query)
+                if "v" in qs and qs["v"] and len(qs["v"][0]) == 11:
+                    list_id = qs.get("list", [""])[0]
+                    # Strip dynamic radio mixes or playlist query params for single video download
+                    if not list_id or list_id.startswith("RD"):
+                        target_url = f"https://www.youtube.com/watch?v={qs['v'][0]}"
+            except Exception:
+                pass
+
+        argv += ["--", target_url]
         return argv
 
     # ── Core run ──────────────────────────────────────────────────
@@ -1224,11 +1570,12 @@ class DownloadManager:
             # behind a possible ~40 MB ffmpeg download, so ask for it without
             # waiting (timeout=0 = "use it if it is already installed").
             selector = task.format_id or ""
+            is_photo = (getattr(task, "media_kind", "") == "image") or selector.startswith("photo:") or selector.startswith("photo_")
             # Direct streams are saved byte-for-byte by _download_direct below,
-            # which never shells out to ffmpeg — including the TikTok "mp3:"
+            # which never shells out to ffmpeg — including photos and the TikTok "mp3:"
             # case, where the CDN URL already points at an mp3.
-            is_direct_only = selector in ("direct_stream", "mp3:direct_stream")
-            needs_ffmpeg = not is_direct_only and (
+            is_direct_only = selector in ("direct_stream", "mp3:direct_stream") or is_photo
+            needs_ffmpeg = not is_direct_only and not is_photo and (
                 task.needs_merge
                 or "+" in selector
                 or selector.startswith("mp3:")
@@ -1253,10 +1600,15 @@ class DownloadManager:
 
             # Immediate Segmented Download:
             # If a direct media URL is already available for self-contained media (no separate merge needed),
+            is_direct_media = (
+                any(ext in (task.direct_url or "").lower() for ext in (".mp4", ".webm", ".m4v", ".mkv", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".wav"))
+                or (task.direct_url and "tikwm.com" in task.direct_url.lower())
+                or (task.direct_url and "twimg.com" in task.direct_url.lower())
+            )
             if (
                 task.direct_url
                 and not _is_manifest_url(task.direct_url)
-                and (is_direct_only or (task.has_audio and not task.needs_merge))
+                and (is_photo or (is_direct_media and (is_direct_only or (task.has_audio and not task.needs_merge))))
             ):
                 logger.info(f"Triggering instant segmented download: {task.direct_url}")
                 await self._download_direct(task, output_dir, cdn_referer=cdn_referer)
@@ -1265,9 +1617,12 @@ class DownloadManager:
                     return
                 if task.status in ("cancelled", "paused"):
                     return
+                if is_photo and task.status == "failed":
+                    return
 
             plat = (task.platform or "").lower()
             url = (task.video_url or "").lower()
+            is_yt = any(p in plat or p in url for p in ("youtube", "youtu.be", "googlevideo"))
             is_strict_cdn = any(
                 p in plat or p in url
                 for p in (
@@ -1276,14 +1631,17 @@ class DownloadManager:
                     "tiktok",
                     "twitter", "x.com",
                     "reddit",
-                    "youtube", "youtu.be", "googlevideo",
                 )
             )
 
             aria2c = None if is_strict_cdn else aria2c_path()
+            # Run YouTube primary pass unauthenticated first (~3.1s start vs 12s+ cookie sync);
+            # retry with cookies below only if unauthenticated fails (e.g. age-gated/private).
+            primary_c_browser = "" if is_yt else cookies_browser
+            primary_c_file = "" if is_yt else cookies_file
 
             await self._download(
-                task, output_dir, cookies_browser, cookies_file,
+                task, output_dir, primary_c_browser, primary_c_file,
                 aria2c=aria2c,
                 ffmpeg=f_dir,
                 cdn_referer=cdn_referer,
@@ -1296,8 +1654,18 @@ class DownloadManager:
                 )
                 task.error = ""
                 await self._download(
-                    task, output_dir, cookies_browser, cookies_file,
+                    task, output_dir, primary_c_browser, primary_c_file,
                     aria2c=None,
+                    ffmpeg=f_dir,
+                    cdn_referer=cdn_referer,
+                )
+            # If YouTube unauthenticated failed and cookies exist, retry authenticated
+            if task.status == "failed" and is_yt and (cookies_file or cookies_browser):
+                logger.info(f"YouTube unauthenticated download failed ({task.error}). Retrying with cookies.")
+                task.error = ""
+                await self._download(
+                    task, output_dir, cookies_browser, cookies_file,
+                    aria2c=aria2c,
                     ffmpeg=f_dir,
                     cdn_referer=cdn_referer,
                 )
@@ -1322,20 +1690,43 @@ class DownloadManager:
             if task.status == "failed" and self._is_fatal(task.error):
                 return
 
+            # If task failed and page_url is known and different from video_url,
+            # fallback to running yt-dlp against the origin page URL
+            target_page = getattr(task, "page_url", "")
+            if (
+                task.status == "failed"
+                and target_page
+                and target_page != task.video_url
+                and not self._is_fatal(task.error)
+            ):
+                logger.info(f"Stream download failed ({task.error}). Attempting fallback with page URL: {target_page}")
+                task.video_url = target_page
+                task.error = ""
+                task.status = "downloading"
+                task.progress = 0.0
+                task.downloaded_bytes = 0
+                await self._download(
+                    task, output_dir, cookies_browser, cookies_file,
+                    aria2c=None,
+                    ffmpeg=f_dir,
+                    cdn_referer=cdn_referer or target_page,
+                )
+
             # ── Final yt-dlp re-extract retry ─────────────────────────────────
             # Only for non-merge (self-contained) formats — merged formats like
             # YouTube 1440p/1080p are handled correctly by yt-dlp with its own
             # format selector and do NOT need re-extraction.
+            target_extract_url = getattr(task, "page_url", "") or task.video_url
             if (
                 task.status == "failed"
-                and task.video_url
+                and target_extract_url
                 and not task.needs_merge
                 and not self._is_fatal(task.error)
             ):
-                logger.info(f"All attempts failed. Attempting full re-extract retry for: {task.video_url}")
+                logger.info(f"All attempts failed. Attempting full re-extract retry for: {target_extract_url}")
                 try:
                     from .extractor import extract as _re_extract_main
-                    fresh_result = await _re_extract_main(task.video_url)
+                    fresh_result = await _re_extract_main(target_extract_url)
                     if fresh_result and fresh_result.formats:
                         # Update direct_url with freshly extracted URL
                         for fmt in fresh_result.formats:
@@ -1381,8 +1772,22 @@ class DownloadManager:
         task.status = "downloading"
         task.engine = "direct"
         task.error = ""
+        selector = task.format_id or ""
+        is_photo = (getattr(task, "media_kind", "") == "image") or selector.startswith("photo:") or selector.startswith("photo_")
         ext = "mp4"
-        if task.format_label and "mp3" in task.format_label.lower():
+        if is_photo:
+            custom_ext = (getattr(task, "format_ext", "") or "").lower().lstrip(".")
+            if custom_ext:
+                ext = custom_ext
+            else:
+                u = (task.direct_url or "").lower()
+                for img_ext in ("png", "webp", "avif", "gif", "jpeg", "jpg"):
+                    if f".{img_ext}" in u or f"format={img_ext}" in u:
+                        ext = "jpg" if img_ext == "jpeg" else img_ext
+                        break
+                else:
+                    ext = "jpg"
+        elif task.format_label and "mp3" in task.format_label.lower():
             ext = "mp3"
         elif task.format_id and "mp3" in task.format_id.lower():
             ext = "mp3"
@@ -1410,24 +1815,51 @@ class DownloadManager:
 
         # Multi-strategy headers to bypass CDN hotlinking / 403 blocks across different CDNs
         stream_is_tikwm = "tikwm.com" in (task.direct_url or "").lower()
+        d_lower = (task.direct_url or "").lower()
+        v_lower = (task.video_url or "").lower()
         if stream_is_tikwm:
             ref = "https://www.tikwm.com/"
+        elif "twimg.com" in d_lower or "twitter.com" in v_lower or "x.com" in v_lower:
+            ref = "https://twitter.com/"
+        elif "pinimg.com" in d_lower or "pinterest.com" in v_lower:
+            ref = "https://www.pinterest.com/"
+        elif "cdninstagram.com" in d_lower or "instagram.com" in v_lower:
+            ref = "https://www.instagram.com/"
+        elif "reddit" in v_lower or "redd.it" in d_lower:
+            ref = "https://www.reddit.com/"
         else:
-            ref = cdn_referer or ("https://www.tiktok.com/" if "tiktok" in (task.video_url or "").lower() else "")
+            ref = cdn_referer or ("https://www.tiktok.com/" if "tiktok" in v_lower else "")
+
+        accept_hdr = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8" if getattr(task, "media_kind", "") == "image" else "*/*"
+
+        stream_origin = ""
+        try:
+            parsed_u = urlparse(task.direct_url or "")
+            if parsed_u.netloc:
+                stream_origin = f"{parsed_u.scheme}://{parsed_u.netloc}/"
+        except Exception:
+            pass
 
         header_strategies = [
             # Strategy 1: Desktop Browser with Referer (most reliable across TikTok, TikWM, Instagram, Twitter CDN)
             {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
                 "Referer": ref,
-                "Accept": "*/*",
+                "Accept": accept_hdr,
             },
-            # Strategy 2: Clean Desktop Browser without Referer
+            # Strategy 2: Stream Domain Origin (bypasses CDNs that reject external site referers)
             {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                "Accept": "*/*",
+                "Referer": stream_origin or ref,
+                "Origin": stream_origin.rstrip("/") if stream_origin else "",
+                "Accept": accept_hdr,
             },
-            # Strategy 3: Mobile App UA
+            # Strategy 3: Clean Desktop Browser without Referer
+            {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                "Accept": accept_hdr,
+            },
+            # Strategy 4: Mobile App UA
             {
                 "User-Agent": "okhttp/3.14.9",
                 "Accept": "*/*",
@@ -1456,17 +1888,53 @@ class DownloadManager:
                     on_progress=_progress_cb,
                     is_cancelled=lambda: task.status == "cancelled",
                     is_paused=lambda: task.status == "paused",
+                    temp_dir=download_temp_dir(task.id),
                 )
 
                 try:
                     success = await downloader.download()
                     if success and os.path.isfile(dest_path):
+                        file_sz = os.path.getsize(dest_path)
+                        # Reject HTML/XML error pages or empty text responses masquerading as video
+                        if not is_photo and file_sz < 5 * 1024 * 1024:
+                            try:
+                                with open(dest_path, "rb") as probe_f:
+                                    head_bytes = probe_f.read(1024).lower()
+                                is_corrupt_text = any(
+                                    marker in head_bytes
+                                    for marker in (
+                                        b"<!doctype html",
+                                        b"<html",
+                                        b"<head",
+                                        b"<body",
+                                        b"<?xml",
+                                        b"<error",
+                                        b'{"error"',
+                                        b'{"message"',
+                                        b"userprojectaccountproblem",
+                                        b"accessdenied",
+                                    )
+                                )
+                                if is_corrupt_text:
+                                    logger.warning(f"Direct stream download returned text/XML/HTML error page ({file_sz} bytes), not video. Removing corrupt file: {dest_path}")
+                                    try:
+                                        os.remove(dest_path)
+                                    except Exception:
+                                        pass
+                                    continue
+                            except Exception as probe_err:
+                                logger.debug(f"Direct stream file probe error: {probe_err}")
                         task.status = "completed"
                         task.progress = 100.0
                         task.speed_bps = 0.0
                         task.eta_seconds = 0
-                        task.total_bytes = os.path.getsize(dest_path)
+                        task.total_bytes = file_sz
                         task.downloaded_bytes = task.total_bytes
+                        self._cleanup_completed_temp_leftovers(task, output_dir)
+                        if not task.thumbnail and getattr(task, "media_kind", "") != "image":
+                            asyncio.create_task(self._generate_and_set_thumbnail(task))
+                        if getattr(task, "subtitles", None):
+                            asyncio.create_task(self._download_and_save_subtitles(task, cdn_referer=cdn_referer))
                         return True
                 except Exception as e:
                     logger.debug(f"Direct stream download strategy error: {e}")
@@ -1501,9 +1969,10 @@ class DownloadManager:
 
         # Attempt 3: Universal re-extract fallback
         try:
-            logger.info(f"Direct URL exhausted. Re-extracting fresh URL for: {task.video_url}")
+            target_re_extract = getattr(task, "page_url", "") or task.video_url
+            logger.info(f"Direct URL exhausted. Re-extracting fresh URL for: {target_re_extract}")
             from .extractor import extract as _re_extract
-            fresh_result = await _re_extract(task.video_url)
+            fresh_result = await _re_extract(target_re_extract)
             fresh_url = ""
             if fresh_result and fresh_result.formats:
                 for fmt in fresh_result.formats:
@@ -1511,12 +1980,21 @@ class DownloadManager:
                         fresh_url = fmt.url
                         break
                 if not fresh_url:
-                    for fmt in fresh_result.formats:
-                        if getattr(fmt, "has_audio", True) and not getattr(fmt, "needs_merge", False) and getattr(fmt, "url", ""):
-                            fresh_url = fmt.url
-                            break
-                if not fresh_url and fresh_result.formats[0].url:
-                    fresh_url = fresh_result.formats[0].url
+                    candidates = [
+                        fmt for fmt in fresh_result.formats
+                        if (getattr(fmt, "has_audio", True) and not getattr(fmt, "needs_merge", False) and getattr(fmt, "url", ""))
+                        and (is_photo or (getattr(fmt, "media_kind", "") != "image" and not (fmt.url or "").lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico"))))
+                    ]
+                    if candidates:
+                        fresh_url = candidates[0].url
+                if not fresh_url and fresh_result.formats:
+                    candidates = [
+                        fmt for fmt in fresh_result.formats
+                        if (is_photo or (getattr(fmt, "media_kind", "") != "image" and not (fmt.url or "").lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico"))))
+                        and getattr(fmt, "url", "")
+                    ]
+                    if candidates:
+                        fresh_url = candidates[0].url
 
             if fresh_url:
                 task.direct_url = fresh_url
@@ -1533,6 +2011,13 @@ class DownloadManager:
         task.error = "Could not download direct media stream. The media link may have expired."
 
     # yt-dlp: "[download]  42.1% of  12.34MiB at  3.21MiB/s ETA 00:03" or "100% of 15.20MiB in 00:04 at 3.50MiB/s"
+    _GENERIC_PROG = re.compile(
+        r"\[download\]\s+(?P<dl>[0-9.]+)(?P<dl_u>[KMGT]iB|[KMGT]B|B)\s+at\s+(?P<spd>[0-9.]+)(?P<spd_u>[KMGT]iB|[KMGT]B|B)/s"
+    )
+    _FRAG_PROG = re.compile(
+        r"\[download\]\s+(?:(?P<dl>[0-9.]+)(?P<dl_u>[KMGT]iB|[KMGT]B|B)\s+at\s+(?P<spd>[0-9.]+)(?P<spd_u>[KMGT]iB|[KMGT]B|B)/s)?.*?\b(?:frag(?:ment)?\s+(?P<f_cur>\d+)\s*/\s*(?P<f_tot>\d+)|chunk\s+(?P<c_cur>\d+)\s+of\s+(?P<c_tot>\d+))"
+    )
+
     _YT_PROG = re.compile(
         r"\[download\]\s+(?P<pct>[0-9.]+)%\s+of\s+~?\s*(?P<size>[0-9.]+)(?P<sz_u>[KMGT]iB|[KMGT]B|B)"
         r"(?:\s+(?:at|in)\s+(?:[0-9:]+\s+at\s+)?(?P<spd>[0-9.]+)(?P<spd_u>[KMGT]iB|[KMGT]B|B)/s)?"
@@ -1540,7 +2025,7 @@ class DownloadManager:
     )
     # aria2c readout: "[#1a2b3c 3.5MiB/45MiB(7%) CN:16 DL:4.2MiB ETA:9s]"
     _ARIA_PROG = re.compile(
-        r"\[#\w+\s+(?P<dl>[0-9.]+)(?P<dl_u>[KMGT]iB|[KMGT]B|B)/(?P<tot>[0-9.]+)(?P<tot_u>[KMGT]iB|[KMGT]B|B)"
+        r"\[#(?P<gid>\w+)\s+(?P<dl>[0-9.]+)(?P<dl_u>[KMGT]iB|[KMGT]B|B)/(?P<tot>[0-9.]+)(?P<tot_u>[KMGT]iB|[KMGT]B|B)"
         r"\((?P<pct>[0-9]+)%\).*?DL:(?P<spd>[0-9.]+)(?P<spd_u>[KMGT]iB|[KMGT]B|B)(?:/s)?"
         r"(?:.*?ETA:(?P<eta>[0-9dhms]+))?"
     )
@@ -1550,6 +2035,7 @@ class DownloadManager:
     _MOVE = re.compile(r'\[MoveFiles\] Moving file ".*?" to "(?P<path>.+)"')
     _EXTRACT = re.compile(r"\[ExtractAudio\] Destination: (?P<path>.+)")
     _SELECTED = re.compile(r"Downloading \d+ format\(s\): (?P<ids>\S+)")
+    _AUX_DEST = re.compile(r"\[info\] (?:Writing video subtitles|Downloading video thumbnail).*?to:\s*(?P<path>.+)")
 
     async def _download(
         self,
@@ -1560,6 +2046,7 @@ class DownloadManager:
         aria2c: Optional[str],
         ffmpeg: Optional[str],
         cdn_referer: str = "",
+        use_info_cache: bool = True,
     ):
         task.status = "downloading"
         task.engine = "aria2c" if aria2c else "ytdlp"
@@ -1568,11 +2055,22 @@ class DownloadManager:
             cdn_referer=cdn_referer,
         )
 
-        temp_dir = os.path.join(str(data_dir()), "temp_downloads")
-        os.makedirs(temp_dir, exist_ok=True)
+        used_cached_json = False
+        if use_info_cache and not cookies_browser and not cookies_file and not getattr(task, "playlist_id", None):
+            try:
+                from .extractor import get_cached_info_json
+                info_json = get_cached_info_json(task.video_url)
+                if info_json and os.path.isfile(info_json) and len(argv) >= 2 and argv[-2] == "--":
+                    argv = argv[:-2] + ["--load-info-json", info_json]
+                    used_cached_json = True
+            except Exception:
+                pass
+
+        temp_dir = download_temp_dir(task.id)
         env = dict(os.environ)
         app_bin = str((app_dir() / "bin").resolve())
-        bin_paths = [p for p in [app_bin, ffmpeg] if p and os.path.isdir(p)]
+        ffmpeg_dir_path = os.path.dirname(ffmpeg) if (ffmpeg and os.path.isfile(ffmpeg)) else (ffmpeg if (ffmpeg and os.path.isdir(ffmpeg)) else "")
+        bin_paths = [p for p in [app_bin, ffmpeg_dir_path] if p and os.path.isdir(p)]
         if bin_paths:
             env["PATH"] = os.pathsep.join(bin_paths) + os.pathsep + env.get("PATH", "")
 
@@ -1593,12 +2091,24 @@ class DownloadManager:
         tail: deque[str] = deque(maxlen=60)
         streams = 2 if ("+" in (task.format_id or "")) else 1  # how many files this format needs
         stream_index = -1  # index of the file currently downloading
+        in_auxiliary_download = False
+        last_aria_gid = ""
         # Per-stream (downloaded, total).
         sizes: dict[int, tuple[int, int]] = {}
 
+        def _update_speed(new_speed: float) -> None:
+            if new_speed > 0:
+                if task.speed_bps <= 0:
+                    task.speed_bps = new_speed
+                else:
+                    task.speed_bps = (0.65 * task.speed_bps) + (0.35 * new_speed)
+
         def record(dl: int, total: int, pct_override: Optional[float] = None) -> None:
             idx = max(stream_index, 0)
-            sizes[idx] = (dl, total)
+            prev_dl, prev_tot = sizes.get(idx, (0, 0))
+            eff_tot = total if total > 0 else prev_tot
+            eff_dl = max(dl, prev_dl) if eff_tot == prev_tot else dl
+            sizes[idx] = (eff_dl, eff_tot)
             task.downloaded_bytes = sum(d for d, _ in sizes.values())
 
             known_total = sum(t for _, t in sizes.values())
@@ -1611,7 +2121,9 @@ class DownloadManager:
                 elif v_tot > 0:
                     dur = getattr(task, "duration", 0) or 0
                     est_audio = int(dur * 16000) if dur > 0 else int(v_tot * 0.08)
-                    task.total_bytes = v_tot + max(est_audio, int(v_tot * 0.08))
+                    est_total = v_tot + max(est_audio, int(v_tot * 0.08))
+                    exp = getattr(task, "expected_bytes", 0)
+                    task.total_bytes = exp if (exp > v_tot and exp < v_tot * 1.5) else est_total
                 elif known_total > 0:
                     task.total_bytes = known_total
                 else:
@@ -1629,7 +2141,11 @@ class DownloadManager:
                 calc_pct = (task.downloaded_bytes / task.total_bytes) * 99.0
                 task.progress = max(task.progress, min(99.0, max(0.0, calc_pct)))
             elif pct_override is not None:
-                task.progress = max(task.progress, min(99.0, max(0.0, pct_override)))
+                if streams == 2:
+                    scaled = (pct_override * 0.90) if idx == 0 else (90.0 + pct_override * 0.09)
+                    task.progress = max(task.progress, min(99.0, max(0.0, scaled)))
+                else:
+                    task.progress = max(task.progress, min(99.0, max(0.0, pct_override * 0.99)))
 
         async for line in self._lines(proc, task, io_state):
             if not line:
@@ -1639,24 +2155,50 @@ class DownloadManager:
             m = self._SELECTED.search(line)
             if m:
                 streams = max(1, len(m.group("ids").split("+")))
+                in_auxiliary_download = False
+                continue
+
+            if self._AUX_DEST.search(line):
+                in_auxiliary_download = True
                 continue
 
             m = self._DEST.search(line) or self._ALREADY.search(line)
             if m:
-                # If moving to the next stream, ensure previous stream was recorded at full
+                path = m.group("path").strip()
+                is_sub = path.lower().endswith(('.vtt', '.srt', '.ass', '.lrc', '.sub', '.json', '.jpg', '.png', '.webp'))
+                if is_sub:
+                    in_auxiliary_download = True
+                    continue
+
+                in_auxiliary_download = False
+                # If moving to the next media stream, ensure previous stream was recorded at full
                 if stream_index >= 0 and stream_index in sizes:
                     prev_dl, prev_tot = sizes[stream_index]
                     if prev_tot > 0:
                         sizes[stream_index] = (prev_tot, prev_tot)
                 stream_index += 1
-                path = m.group("path").strip()
+                last_aria_gid = ""
                 if streams == 1 or stream_index == 0:
                     task.file_path = path
+                if (task.title or "").strip().lower() in ("", "youtube", "youtube video", "video", "web video", "video download", "watch"):
+                    stem = re.sub(r"(\.f\d+)?\.[a-zA-Z0-9]{2,4}$", "", os.path.basename(path))
+                    stem = re.sub(r"\s*\[[^\]]+\](\s*\(\d+\))?$", "", stem).strip()
+                    if stem and stem.lower() not in ("youtube", "video", "web video"):
+                        task.title = stem
+                        self._save_history()
                 continue
 
             m = self._MOVE.search(line) or self._MERGE.search(line) or self._EXTRACT.search(line)
             if m:
-                task.file_path = m.group("path").strip().strip('"')
+                in_auxiliary_download = False
+                cand_path = m.group("path").strip().strip('"')
+                if not cand_path.lower().endswith(('.vtt', '.srt', '.ass', '.lrc', '.sub', '.json', '.jpg', '.png', '.webp')):
+                    task.file_path = cand_path
+                    if (task.title or "").strip().lower() in ("", "youtube", "youtube video", "video", "web video", "video download", "watch"):
+                        stem = re.sub(r"(\.f\d+)?\.[a-zA-Z0-9]{2,4}$", "", os.path.basename(cand_path))
+                        stem = re.sub(r"\s*\[[^\]]+\](\s*\(\d+\))?$", "", stem).strip()
+                        if stem and stem.lower() not in ("youtube", "video", "web video"):
+                            task.title = stem
                 task.status = "merging"
                 task.progress = 99.0
                 task.speed_bps = 0.0
@@ -1666,12 +2208,16 @@ class DownloadManager:
                 continue
 
             if "[Merger]" in line or "[ExtractAudio]" in line or "[FixupM3u8]" in line:
+                in_auxiliary_download = False
                 task.status = "merging"
                 task.progress = 99.0
                 task.speed_bps = 0.0
                 task.eta_seconds = 0
                 if task.total_bytes > 0:
                     task.downloaded_bytes = task.total_bytes
+                continue
+
+            if in_auxiliary_download:
                 continue
 
             m = self._YT_PROG.search(line)
@@ -1681,12 +2227,7 @@ class DownloadManager:
                 dl_bytes = int(total * pct / 100)
                 record(dl_bytes, total, pct_override=pct)
                 if m.group("spd"):
-                    new_speed = float(_bytes_from_value(m.group("spd"), m.group("spd_u")))
-                    if new_speed > 0:
-                        if task.speed_bps <= 0:
-                            task.speed_bps = new_speed
-                        else:
-                            task.speed_bps = (0.65 * task.speed_bps) + (0.35 * new_speed)
+                    _update_speed(float(_bytes_from_value(m.group("spd"), m.group("spd_u"))))
                 if m.group("eta"):
                     task.eta_seconds = _seconds_from_eta(m.group("eta"))
                 if task.status == "merging":
@@ -1695,24 +2236,70 @@ class DownloadManager:
 
             m = self._ARIA_PROG.search(line)
             if m:
+                gid = m.group("gid") or ""
                 dl = _bytes_from_value(m.group("dl"), m.group("dl_u"))
                 total = _bytes_from_value(m.group("tot"), m.group("tot_u"))
                 pct = float(m.group("pct"))
+                # Ignore tiny <150 KB auxiliary transfers if stream_index hasn't started yet
+                if stream_index < 0 and total > 0 and total < 150 * 1024 and streams == 2:
+                    continue
+                if last_aria_gid and gid and gid != last_aria_gid:
+                    cur_idx = max(stream_index, 0)
+                    prev_dl, prev_tot = sizes.get(cur_idx, (0, 0))
+                    if prev_tot > 0 and cur_idx + 1 < streams:
+                        sizes[cur_idx] = (prev_tot, prev_tot)
+                        stream_index = cur_idx + 1
+                if gid:
+                    last_aria_gid = gid
                 record(dl, total, pct_override=pct)
                 if m.group("spd"):
-                    new_speed = float(_bytes_from_value(m.group("spd"), m.group("spd_u")))
-                    if new_speed > 0:
-                        if task.speed_bps <= 0:
-                            task.speed_bps = new_speed
-                        else:
-                            task.speed_bps = (0.65 * task.speed_bps) + (0.35 * new_speed)
+                    _update_speed(float(_bytes_from_value(m.group("spd"), m.group("spd_u"))))
                 if m.group("eta"):
                     task.eta_seconds = _parse_aria2_eta(m.group("eta") or "")
                 if task.status == "merging":
                     task.status = "downloading"
+                continue
+
+            m = self._FRAG_PROG.search(line)
+            if m:
+                dl_bytes = _bytes_from_value(m.group("dl"), m.group("dl_u")) if m.group("dl") else task.downloaded_bytes
+                cur_f = int(m.group("f_cur") or m.group("c_cur") or 0)
+                tot_f = int(m.group("f_tot") or m.group("c_tot") or 0)
+                frag_pct = (cur_f / tot_f * 100.0) if (tot_f > 0 and cur_f >= 0) else None
+                est_total = int(dl_bytes * tot_f / cur_f) if (cur_f >= 2 and tot_f >= cur_f and dl_bytes > 0) else 0
+                record(dl_bytes, est_total, pct_override=frag_pct)
+                if m.group("spd"):
+                    _update_speed(float(_bytes_from_value(m.group("spd"), m.group("spd_u"))))
+                if task.status == "merging":
+                    task.status = "downloading"
+                continue
+
+            m = self._GENERIC_PROG.search(line)
+            if m:
+                dl_bytes = _bytes_from_value(m.group("dl"), m.group("dl_u"))
+                record(dl_bytes, 0)
+                if m.group("spd"):
+                    _update_speed(float(_bytes_from_value(m.group("spd"), m.group("spd_u"))))
+                if task.status == "merging":
+                    task.status = "downloading"
+                continue
 
         await proc.wait()
         watchdog.cancel()
+
+        # If fast-start cached info.json failed (e.g. expired stream URL), evict and retry once with live URL extraction
+        if used_cached_json and proc.returncode != 0 and task.status not in ("cancelled", "paused"):
+            try:
+                from .extractor import invalidate_cached_info_json
+                invalidate_cached_info_json(task.video_url)
+            except Exception:
+                pass
+            task.error = ""
+            await self._download(
+                task, output_dir, cookies_browser, cookies_file, aria2c, ffmpeg,
+                cdn_referer=cdn_referer, use_info_cache=False,
+            )
+            return
 
         # "paused" was missing here, so pausing killed the process and then the
         # non-zero exit code immediately overwrote the status with "failed".
@@ -1730,7 +2317,7 @@ class DownloadManager:
                               "started sending data; try again in a moment.")
             task.speed_bps = 0.0
             task.eta_seconds = 0
-            self._cleanup_partial(task.file_path)
+            self._cleanup_partial(task.file_path, task_id=task.id)
             return
 
         if proc.returncode == 0:
@@ -1738,12 +2325,14 @@ class DownloadManager:
             task.progress = 100.0
             task.speed_bps = 0.0
             task.eta_seconds = 0
-            if not task.file_path or not os.path.isfile(task.file_path) or "temp_downloads" in task.file_path:
+            if not task.file_path or not os.path.isfile(task.file_path) or "temp_downloads" in task.file_path or ".savitar_temp" in task.file_path:
                 found = _guess_output(output_dir, task.title) or _guess_output(output_dir, task.file_path)
                 if found:
                     task.file_path = found
                 elif os.path.isdir(output_dir):
                     task.file_path = output_dir
+
+            self._cleanup_completed_temp_leftovers(task, output_dir)
 
             if task.file_path and os.path.isfile(task.file_path):
                 try:
@@ -1759,6 +2348,209 @@ class DownloadManager:
             task.speed_bps = 0.0
             task.eta_seconds = 0
             task.error = _friendly_error("\n".join(tail))
+
+    def _cleanup_completed_temp_leftovers(self, task: DownloadTask, output_dir: str) -> None:
+        """Delete any leftover subtitle/fragment/intermediate files for a finished task and remove empty temp dirs."""
+        final_abs = os.path.abspath(task.file_path) if (task.file_path and os.path.isfile(task.file_path)) else ""
+        stem = os.path.splitext(os.path.basename(final_abs))[0] if final_abs else ""
+        if not stem and task.title:
+            stem = task.title.strip()
+
+        other_active_files = {
+            os.path.abspath(t.file_path)
+            for t in self._tasks.values()
+            if t.id != task.id and t.status in ACTIVE_STATUSES and t.file_path
+        }
+
+        task_temp_dir = download_temp_dir(task.id, create=False) if task.id else ""
+        if task_temp_dir and os.path.isdir(task_temp_dir):
+            try:
+                for entry in os.scandir(task_temp_dir):
+                    if not entry.is_file():
+                        continue
+                    ent_abs = os.path.abspath(entry.path)
+                    if ent_abs == final_abs or ent_abs in other_active_files:
+                        continue
+                    try:
+                        os.remove(entry.path)
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+            _cleanup_savitar_temp_if_empty(task_temp_dir)
+
+        legacy_temp_dir = os.path.join(output_dir, ".savitar_temp") if output_dir else ""
+        temp_root = download_temp_root(create=False)
+        scan_targets: list[tuple[str, bool]] = []
+        if output_dir and os.path.isdir(output_dir):
+            scan_targets.append((output_dir, False))
+        if legacy_temp_dir and os.path.isdir(legacy_temp_dir):
+            scan_targets.append((legacy_temp_dir, True))
+        if temp_root and os.path.isdir(temp_root):
+            scan_targets.append((temp_root, True))
+
+        for scan_dir, in_temp_store in scan_targets:
+            if not stem:
+                continue
+            try:
+                for entry in os.scandir(scan_dir):
+                    if not entry.is_file():
+                        continue
+                    ent_abs = os.path.abspath(entry.path)
+                    if ent_abs == final_abs or ent_abs in other_active_files:
+                        continue
+                    if not entry.name.startswith(stem):
+                        continue
+                    suffix = entry.name[len(stem):]
+                    if _TEMP_ARTIFACT_SUFFIX_RE.match(suffix) or (in_temp_store and suffix.startswith(".")):
+                        try:
+                            os.remove(entry.path)
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+
+        if legacy_temp_dir:
+            _cleanup_savitar_temp_if_empty(legacy_temp_dir)
+
+
+    @staticmethod
+    def _clean_fallback_title(title: str, page_url: str = "") -> str:
+        manifest_names = {"master.m3u8", "master", "playlist.m3u8", "playlist", "stream", "stream.m3u8", "manifest.mpd", "hls", "dash"}
+        t_low = (title or "").lower().strip()
+        if not title or t_low in manifest_names or any(t_low.startswith(m) for m in ("master", "playlist")):
+            if page_url:
+                try:
+                    p = urlparse(page_url)
+                    path = p.path.rstrip("/")
+                    parts = [pt for pt in path.split("/") if pt and pt not in ("watch", "v", "video", "episodes", "episode")]
+                    if parts:
+                        show_part = parts[0]
+                        ep_part = parts[1] if len(parts) > 1 else ""
+                        show_clean = re.sub(r"-\d+$", "", show_part).replace("-", " ").title()
+                        if ep_part:
+                            ep_clean = ep_part.replace("-", " ").title()
+                            return f"{show_clean} {ep_clean}".strip()
+                        return show_clean.strip()
+                except Exception:
+                    pass
+        return title or "Media Stream"
+
+    @staticmethod
+    def _vtt_to_srt(vtt_text: str) -> str:
+        """Convert WebVTT subtitle text to standard SubRip (.srt) format."""
+        lines = vtt_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        output_blocks = []
+        current_block = []
+        block_idx = 1
+        
+        ts_pattern = re.compile(r"^(?:(\d{1,2}):)?(\d{2}):(\d{2})\.(\d{3})\s+-->\s+(?:(\d{1,2}):)?(\d{2}):(\d{2})\.(\d{3})")
+        
+        def format_ts(h, m, s, ms):
+            hours = int(h) if h else 0
+            return f"{hours:02d}:{int(m):02d}:{int(s):02d},{ms}"
+
+        for line in lines:
+            line_str = line.strip()
+            if not line_str or line_str.startswith("WEBVTT") or line_str.startswith("Kind:") or line_str.startswith("Language:") or line_str.startswith("NOTE"):
+                if current_block:
+                    output_blocks.append(f"{block_idx}\n" + "\n".join(current_block))
+                    block_idx += 1
+                    current_block = []
+                continue
+                
+            m = ts_pattern.match(line_str)
+            if m:
+                h1, m1, s1, ms1, h2, m2, s2, ms2 = m.groups()
+                start_ts = format_ts(h1, m1, s1, ms1)
+                end_ts = format_ts(h2, m2, s2, ms2)
+                current_block.append(f"{start_ts} --> {end_ts}")
+            elif current_block:
+                current_block.append(line_str)
+
+        if current_block:
+            output_blocks.append(f"{block_idx}\n" + "\n".join(current_block))
+
+        return "\n\n".join(output_blocks) + ("\n" if output_blocks else "")
+
+    async def _generate_and_set_thumbnail(self, task: DownloadTask) -> None:
+        try:
+            if not task.file_path or not os.path.isfile(task.file_path):
+                return
+            from .binaries import ffmpeg_path
+            ff = ffmpeg_path()
+            if not ff:
+                return
+            thumb_dir = os.path.join(_effective_data_dir(), "thumbnails")
+            os.makedirs(thumb_dir, exist_ok=True)
+            thumb_file = os.path.join(thumb_dir, f"{task.id}.jpg")
+            cmd = [
+                ff, "-y",
+                "-ss", "00:00:01",
+                "-i", task.file_path,
+                "-vframes", "1",
+                "-q:v", "2",
+                thumb_file
+            ]
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                **popen_kwargs()
+            )
+            await proc.wait()
+            if os.path.isfile(thumb_file) and os.path.getsize(thumb_file) > 100:
+                task.thumbnail = f"/api/thumbnail/{task.id}"
+                self._save_history()
+        except Exception as e:
+            logger.debug(f"Thumbnail generation error: {e}")
+
+    async def _download_and_save_subtitles(self, task: DownloadTask, cdn_referer: str = "") -> None:
+        try:
+            if not task.file_path or not os.path.isfile(task.file_path):
+                return
+            if not getattr(task, "subtitles", None):
+                return
+
+            subs = task.subtitles
+            target_sub = next((s for s in subs if s.get("lang", "").lower().startswith("en")), subs[0])
+            sub_url = target_sub.get("url")
+            if not sub_url:
+                return
+
+            lang = target_sub.get("lang") or "en"
+            base_stem, _ = os.path.splitext(task.file_path)
+            out_srt = f"{base_stem}.{lang}.srt"
+            if os.path.isfile(out_srt):
+                return
+
+            import urllib.request
+            headers = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            }
+            ref = cdn_referer or getattr(task, "cdn_referer", "") or getattr(task, "page_url", "")
+            if ref:
+                headers["Referer"] = ref
+                try:
+                    p_ref = urlparse(ref)
+                    if p_ref.scheme and p_ref.netloc:
+                        headers["Origin"] = f"{p_ref.scheme}://{p_ref.netloc}"
+                except Exception:
+                    pass
+
+            req = urllib.request.Request(sub_url, headers=headers)
+            loop = asyncio.get_running_loop()
+            sub_content = await loop.run_in_executor(None, lambda: urllib.request.urlopen(req, timeout=10).read().decode("utf-8", errors="ignore"))
+
+            if not sub_content or len(sub_content.strip()) < 10:
+                return
+
+            final_text = self._vtt_to_srt(sub_content) if "WEBVTT" in sub_content.upper() else sub_content
+
+            with open(out_srt, "w", encoding="utf-8") as f:
+                f.write(final_text)
+        except Exception as e:
+            logger.debug(f"Subtitle download error: {e}")
 
     async def _stall_watchdog(self, proc, task: DownloadTask, state: dict) -> None:
         """Kill the subprocess if it stops producing output.
@@ -1827,6 +2619,8 @@ class DownloadManager:
 
 # ── Utilities ────────────────────────────────────────────────────────────────
 
+MEDIA_EXTS = ('.mp4', '.mkv', '.webm', '.avi', '.mov', '.flv', '.ts', '.m4v', '.mp3', '.m4a', '.aac', '.opus', '.flac', '.wav', '.ogg')
+
 def _guess_output(output_dir: str, expected: str) -> str:
     """Find the real file in output_dir."""
     if not output_dir or not os.path.isdir(output_dir):
@@ -1843,6 +2637,9 @@ def _guess_output(output_dir: str, expected: str) -> str:
                 and (os.path.splitext(name)[0] == stem or (clean_stem and clean_stem in name))
             ]
             if matches:
+                media_matches = [m for m in matches if m.lower().endswith(MEDIA_EXTS)]
+                if media_matches:
+                    return max(media_matches, key=os.path.getmtime)
                 return max(matches, key=os.path.getmtime)
 
         # Fallback: get the newest media file created in output_dir
@@ -1853,6 +2650,9 @@ def _guess_output(output_dir: str, expected: str) -> str:
             and os.path.isfile(os.path.join(output_dir, name))
         ]
         if matches:
+            media_matches = [m for m in matches if m.lower().endswith(MEDIA_EXTS)]
+            if media_matches:
+                return max(media_matches, key=os.path.getmtime)
             return max(matches, key=os.path.getmtime)
     except OSError:
         pass
@@ -1874,9 +2674,12 @@ def _friendly_error(output: str) -> str:
     """Convert raw yt-dlp/aria2c output into a user-readable message."""
     low = output.lower()
 
-    if any(p in low for p in ("private video", "login required", "age-restricted",
-                              "sign in", "requires authentication", "--cookies")):
-        return "This video is private or age-restricted. Go to Settings → Privacy & Cookies, import your signed-in cookies.txt file or select your browser (e.g. Firefox), and retry. For Instagram, try the SaveVid button."
+    if any(p in low for p in ("private video", "this video is private", "video is private",
+                              "login required", "sign in to confirm your age", "age-restricted",
+                              "confirm your age", "account is private")):
+        return "This video is private or age-restricted. Go to Settings → Privacy & Cookies, select your browser (e.g. Chrome), and retry."
+    if "sign in to confirm you" in low:
+        return "YouTube anti-bot verification triggered. Go to Settings → Privacy & Cookies, select your browser (e.g. Chrome), and retry."
     # Checked before the "not found" branch below, which would otherwise claim a
     # missing ffmpeg meant a missing video.
     if "ffmpeg" in low or "ffprobe" in low:

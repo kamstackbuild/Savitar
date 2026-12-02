@@ -25,6 +25,7 @@ from .binaries import (
     EXE,
     IS_WIN,
     bin_dir,
+    clear_tool_cache,
     data_dir,
     find_tool,
     popen_kwargs,
@@ -103,47 +104,81 @@ def _download(url: str, dest: str) -> None:
 # ── install helpers ───────────────────────────────────────────────────────────
 
 def _install(src: str, name: str) -> str:
-    """Put ``src`` in the managed bin dir as ``name``, replacing any old copy."""
+    """Put ``src`` in the managed bin dir as ``name``, atomically replacing any old copy."""
     target = bin_dir() / f"{name}{EXE}"
-    if target.exists():
-        stale = target.with_name(target.name + ".old")
-        try:
-            if stale.exists():
-                stale.unlink()
-            target.rename(stale)  # Windows won't overwrite a running exe
-        except OSError:
-            pass
-    shutil.copy2(src, target)
+    staging = target.with_name(f".{name}.tmp{EXE}")
+    shutil.copy2(src, staging)
     if not IS_WIN:
-        os.chmod(target, 0o755)
+        os.chmod(staging, 0o755)
+    try:
+        os.replace(staging, target)
+    except OSError:
+        if target.exists():
+            stale = target.with_name(f"{target.stem}.old.{int(time.time())}{EXE}")
+            try:
+                target.rename(stale)  # Windows won't overwrite a running exe
+            except OSError:
+                pass
+        os.replace(staging, target)
+    for pattern in (f"{name}.old.*", f"{name}{EXE}.old*"):
+        for f in bin_dir().glob(pattern):
+            try:
+                f.unlink(missing_ok=True)
+            except OSError:
+                pass
+    clear_tool_cache(name)
     return str(target)
 
 
 def _extract_tools(archive: str, wanted: set[str], out_dir: str) -> dict[str, str]:
-    """Pull the executables named in ``wanted`` out of a zip/tar archive."""
+    """Safely pull the executables named in ``wanted`` out of a zip/tar archive."""
     found: dict[str, str] = {}
+    out_root = os.path.realpath(out_dir)
+    os.makedirs(out_root, exist_ok=True)
 
-    def _stem(member: str) -> str:
-        base = os.path.basename(member)
-        return base[:-4] if base.lower().endswith(".exe") else base
+    def _safe_dest(member: str) -> tuple[str, str] | None:
+        normalized = member.replace("\\", "/")
+        parts = [p for p in normalized.split("/") if p]
+        if not parts or normalized.startswith("/") or ".." in parts:
+            return None
+        base = parts[-1]
+        if not base or ":" in base:
+            return None
+        stem = base[:-4] if base.lower().endswith(".exe") else base
+        dest = os.path.realpath(os.path.join(out_root, base))
+        if not dest.startswith(out_root + os.sep):
+            return None
+        return stem, dest
 
     if zipfile.is_zipfile(archive):
         with zipfile.ZipFile(archive) as zf:
             for member in zf.namelist():
                 if member.endswith("/"):
                     continue
-                stem = _stem(member)
+                resolved = _safe_dest(member)
+                if not resolved:
+                    continue
+                stem, dest = resolved
                 if stem in wanted and stem not in found:
-                    found[stem] = zf.extract(member, out_dir)
+                    with zf.open(member, "r") as src, open(dest, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    found[stem] = dest
     else:
         with tarfile.open(archive) as tf:
             for member in tf.getmembers():
                 if not member.isfile():
                     continue
-                stem = _stem(member.name)
+                resolved = _safe_dest(member.name)
+                if not resolved:
+                    continue
+                stem, dest = resolved
                 if stem in wanted and stem not in found:
-                    tf.extract(member, out_dir)
-                    found[stem] = os.path.join(out_dir, member.name)
+                    src = tf.extractfile(member)
+                    if src is None:
+                        continue
+                    with src, open(dest, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    found[stem] = dest
     return found
 
 
@@ -207,16 +242,24 @@ async def check_latest_ytdlp() -> dict:
     """Latest release tag plus the standalone binary URL for this platform."""
     try:
         data = await _json(_GH.format(repo="yt-dlp/yt-dlp"))
+        wanted = _ytdlp_asset_name()
+        url = ""
+        for asset in data.get("assets", []):
+            if asset.get("name") == wanted:
+                url = asset.get("browser_download_url") or ""
+                break
+        if url:
+            return {"version": (data.get("tag_name") or "").lstrip("v"), "download_url": url}
     except Exception:
-        return {"version": "", "download_url": ""}
+        pass
 
-    wanted = _ytdlp_asset_name()
-    url = ""
-    for asset in data.get("assets", []):
-        if asset.get("name") == wanted:
-            url = asset.get("browser_download_url") or ""
-            break
-    return {"version": (data.get("tag_name") or "").lstrip("v"), "download_url": url}
+    # Direct release download fallback without hitting GitHub API rate limits
+    if IS_WIN:
+        return {
+            "version": "latest",
+            "download_url": "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
+        }
+    return {"version": "", "download_url": ""}
 
 
 async def _pip_update_ytdlp() -> bool:
@@ -257,6 +300,11 @@ async def update_ytdlp(progress_callback: ProgressCB = None) -> dict:
             await loop.run_in_executor(None, _work)
             new = await get_ytdlp_version()
             if new:
+                try:
+                    from .extractor import clear_extract_cache
+                    clear_extract_cache()
+                except Exception:
+                    pass
                 return {"ok": True, "message": f"yt-dlp {new}",
                         "old_version": old, "new_version": new}
         except Exception as exc:
@@ -307,11 +355,19 @@ def _pick_aria2_asset(assets: list[dict]) -> str:
 async def check_latest_aria2() -> dict:
     try:
         data = await _json(_GH.format(repo="aria2/aria2"))
+        tag = (data.get("tag_name") or "").replace("release-", "").lstrip("v")
+        url = _pick_aria2_asset(data.get("assets", []))
+        if url:
+            return {"version": tag, "download_url": url}
     except Exception:
-        return {"version": "", "download_url": ""}
+        pass
 
-    tag = (data.get("tag_name") or "").replace("release-", "").lstrip("v")
-    return {"version": tag, "download_url": _pick_aria2_asset(data.get("assets", []))}
+    if IS_WIN:
+        return {
+            "version": "1.37.0",
+            "download_url": "https://github.com/aria2/aria2/releases/download/release-1.37.0/aria2-1.37.0-win-64bit-build1.zip",
+        }
+    return {"version": "", "download_url": ""}
 
 
 async def update_aria2c(progress_callback: ProgressCB = None) -> dict:

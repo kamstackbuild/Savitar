@@ -44,13 +44,17 @@
         .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
         .replace(/"/g,'&quot;').replace(/'/g,'&#039;'));
 
-    async function api(url, method = 'GET', body = null) {
+    async function api(url, method = 'GET', body = null, signal = null) {
         try {
             const opts = { method, headers: {} };
+            if (signal) opts.signal = signal;
             if (body) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
             const r = await fetch(url, opts);
             return await r.json();
         } catch (e) {
+            if (e && e.name === 'AbortError') {
+                return { ok: false, aborted: true, message: 'Request aborted' };
+            }
             console.error('API', url, e);
             return { ok: false, message: e.message };
         }
@@ -175,6 +179,10 @@
         $$('.page').forEach(el => {
             el.classList.toggle('active', el.id === `page-${page}`);
         });
+
+        if (page === 'extension' && typeof refreshExtensionStatus === 'function') {
+            refreshExtensionStatus();
+        }
     }
 
     function setupNav() {
@@ -186,11 +194,23 @@
             });
         });
 
+        // Delegate [data-navigate] elements (e.g. from Settings or Banners)
+        document.addEventListener('click', (e) => {
+            const navBtn = e.target.closest('[data-navigate]');
+            if (navBtn) {
+                e.preventDefault();
+                const targetPage = navBtn.dataset.navigate;
+                if (targetPage) navigate(targetPage);
+            }
+        });
+
         // View All button on Home → go to Downloads page
         const viewAllBtn = $('#btn-view-all');
         if (viewAllBtn) {
             viewAllBtn.addEventListener('click', () => navigate('downloads'));
         }
+
+        window.savitarNavigate = navigate;
     }
 
     // ── Platforms ──────────────────────────────
@@ -243,13 +263,47 @@
         }
     }
 
+    // ── Extraction Cancellation & Process Management ───────────
+    let activeExtractController = null;
+    let activeExtractId = null;
+
+    function cancelActiveExtraction() {
+        if (activeExtractController) {
+            try { activeExtractController.abort(); } catch (_) {}
+            activeExtractController = null;
+        }
+        if (activeExtractId) {
+            const exId = activeExtractId;
+            activeExtractId = null;
+            api('/api/extract/cancel', 'POST', { extract_id: exId }).catch(() => {});
+        } else {
+            api('/api/extract/cancel', 'POST', {}).catch(() => {});
+        }
+        const plBtn = $('#btn-playlist-extract');
+        if (plBtn) plBtn.disabled = false;
+        const exBtn = $('#btn-extract');
+        if (exBtn) exBtn.disabled = false;
+        $('#playlist-skeleton')?.classList.add('hidden');
+        $('#loading-skeleton')?.classList.add('hidden');
+    }
+
     // ── Extract ────────────────────────────────
     function setupExtract() {
         const input = $('#url-input');
         const btn = $('#btn-extract');
         const pasteBtn = $('#btn-paste');
         const clearBtn = $('#btn-clear-url');
+        const cancelBtn = $('#btn-cancel-extract');
         if (!btn || !input) return;
+
+        // Cancel button in loading skeleton
+        if (cancelBtn) {
+            cancelBtn.addEventListener('click', () => {
+                cancelActiveExtraction();
+                hideAllResults();
+                input.focus();
+            });
+        }
 
         // Paste from clipboard button
         if (pasteBtn) {
@@ -273,6 +327,7 @@
         // Clear (X) button
         if (clearBtn) {
             clearBtn.addEventListener('click', () => {
+                cancelActiveExtraction();
                 input.value = '';
                 updateClearBtn();
                 hideAllResults();
@@ -280,13 +335,14 @@
             });
         }
 
-        // Show/hide clear button based on input content
+        // Show/hide clear button based on input content, and cancel if input cleared
         function updateClearBtn() {
             if (!clearBtn) return;
-            if (input.value.trim()) {
-                clearBtn.classList.remove('hidden');
-            } else {
-                clearBtn.classList.add('hidden');
+            const hasVal = Boolean(input.value.trim());
+            clearBtn.classList.toggle('hidden', !hasVal);
+            if (!hasVal && (activeExtractController || activeExtractId)) {
+                cancelActiveExtraction();
+                hideAllResults();
             }
         }
 
@@ -298,9 +354,9 @@
                 const val = input.value.trim();
                 if (/^(https?:\/\/|www\.)/i.test(val)) {
                     if (pasteDebounce) clearTimeout(pasteDebounce);
-                    pasteDebounce = setTimeout(() => doExtract(), 120);
+                    doExtract();
                 }
-            }, 30);
+            }, 10);
         });
 
         btn.addEventListener('click', () => doExtract());
@@ -324,7 +380,7 @@
             } catch (_) {}
         }
         window.addEventListener('focus', () => {
-            setTimeout(prewarmClipboard, 250);
+            setTimeout(prewarmClipboard, 50);
         });
     }
 
@@ -332,6 +388,8 @@
         const input = $('#url-input');
         const url = input?.value.trim();
         if (!url) return;
+
+        cancelActiveExtraction();
 
         // Smart route to Playlist & Channel Downloader if user pasted a playlist or channel URL
         if (isPlaylistUrl(url)) {
@@ -354,7 +412,23 @@
         hideAllResults();
         $('#loading-skeleton')?.classList.remove('hidden');
 
-        const data = await api('/api/extract', 'POST', { url });
+        activeExtractController = new AbortController();
+        activeExtractId = 'ex_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
+
+        const data = await api(
+            '/api/extract',
+            'POST',
+            { url, extract_id: activeExtractId },
+            activeExtractController.signal
+        );
+
+        activeExtractController = null;
+        activeExtractId = null;
+
+        if (data.aborted) {
+            $('#loading-skeleton')?.classList.add('hidden');
+            return;
+        }
 
         $('#loading-skeleton')?.classList.add('hidden');
 
@@ -416,26 +490,93 @@
     }
 
     function renderResultCard(data) {
+        const isPhoto = (data.media_kind === 'image') || (data.formats || []).some(f => f.media_kind === 'image' || ['jpg', 'jpeg', 'png', 'webp', 'avif'].includes((f.ext || '').toLowerCase()));
         const thumb = $('#result-thumb');
         const wrap = thumb?.closest('.media-thumb-wrap');
-        if (wrap) wrap.classList.toggle('no-thumb', !data.thumbnail);
+        const fallback = $('#thumbnail-fallback');
+        if (fallback) {
+            fallback.textContent = isPhoto ? '📷' : '▶';
+        }
+        if (wrap) {
+            wrap.classList.toggle('is-photo', isPhoto);
+            wrap.classList.toggle('no-thumb', !data.thumbnail);
+            wrap.classList.remove('is-portrait');
+        }
+
+        const photoDim = $('#result-photo-dim');
+        if (photoDim) {
+            const initialDim = (data.formats && data.formats[0] && data.formats[0].sublabel && data.formats[0].sublabel !== 'UHD') ? data.formats[0].sublabel : 'UHD';
+            photoDim.textContent = isPhoto ? initialDim : '';
+            photoDim.classList.toggle('hidden', !isPhoto);
+        }
+
         if (thumb) {
+            thumb.onload = function() {
+                const nw = thumb.naturalWidth;
+                const nh = thumb.naturalHeight;
+                if (isPhoto && nw && nh) {
+                    const dimText = `${nw}×${nh}`;
+                    if (photoDim) {
+                        photoDim.textContent = dimText;
+                        photoDim.classList.remove('hidden');
+                    }
+                    if (wrap) {
+                        wrap.classList.toggle('is-portrait', nh > nw);
+                    }
+                    updatePhotoMeta(dimText);
+                }
+            };
+            const rawThumb = data.thumbnail || '';
+            thumb.dataset.origSrc = rawThumb;
+            thumb.dataset.currentFmtUrl = rawThumb;
             thumb.src = '';
-            if (data.thumbnail) thumb.src = data.thumbnail;
+            if (rawThumb) {
+                const needsProxy = rawThumb.includes('cdninstagram.com')
+                    || rawThumb.includes('fbcdn.net')
+                    || rawThumb.includes('tiktokcdn.com')
+                    || rawThumb.includes('tikwm.com')
+                    || rawThumb.includes('twimg.com')
+                    || rawThumb.includes('pinimg.com');
+                thumb.src = needsProxy ? `/api/proxy-image?url=${encodeURIComponent(rawThumb)}` : rawThumb;
+            }
         }
 
         const durVal = data.duration || data.duration_seconds || 0;
         const dur = $('#result-duration');
         if (dur) {
-            dur.textContent = formatDuration(durVal);
-            dur.classList.toggle('hidden', !durVal);
+            if (isPhoto) {
+                dur.textContent = '';
+                dur.classList.add('hidden');
+            } else {
+                dur.textContent = formatDuration(durVal);
+                dur.classList.toggle('hidden', !durVal);
+            }
         }
 
         const kind = $('#result-kind');
-        if (kind) kind.textContent = (data.media_kind || 'video').toUpperCase();
+        if (kind) {
+            if (isPhoto) {
+                kind.textContent = '📷 PHOTO';
+                kind.style.background = 'linear-gradient(135deg, rgba(234, 88, 12, 0.9), rgba(249, 115, 22, 0.9))';
+            } else {
+                kind.textContent = (data.media_kind || 'video').toUpperCase();
+                kind.style.background = '';
+            }
+        }
 
         const titleEl = $('#result-title');
         if (titleEl) { titleEl.textContent = data.title || 'Unknown Title'; titleEl.title = data.title || ''; }
+
+        function updatePhotoMeta(dim) {
+            const metaEl = $('#result-meta');
+            if (!metaEl) return;
+            const platform = data.platform || data.extractor || data.source_platform || '';
+            const bits = [];
+            if (data.author) bits.push(`<span>${esc(data.author)}</span>`);
+            if (platform) bits.push(`<span class="meta-platform">${esc(platform)}</span>`);
+            if (dim) bits.push(`<span class="meta-dim" style="font-weight:700;color:var(--text-1);">${esc(dim)} px</span>`);
+            metaEl.innerHTML = bits.join('<span class="meta-dot">•</span>');
+        }
 
         // Dot-separated meta row: author · duration · platform
         const metaEl = $('#result-meta');
@@ -443,9 +584,23 @@
             const platform = data.platform || data.extractor || data.source_platform || '';
             const bits = [];
             if (data.author) bits.push(`<span>${esc(data.author)}</span>`);
-            if (durVal) bits.push(`<span>${formatDuration(durVal)}</span>`);
+            if (durVal && !isPhoto) bits.push(`<span>${formatDuration(durVal)}</span>`);
             if (platform) bits.push(`<span class="meta-platform">${esc(platform)}</span>`);
+            if (isPhoto && data.formats && data.formats[0] && data.formats[0].sublabel && data.formats[0].sublabel !== 'UHD') {
+                bits.push(`<span class="meta-dim" style="font-weight:700;color:var(--text-1);">${esc(data.formats[0].sublabel)} px</span>`);
+            }
             metaEl.innerHTML = bits.join('<span class="meta-dot">•</span>');
+        }
+
+        // Auto-select Photo filter tab if media is an image
+        if (isPhoto) {
+            const tabs = $$('#format-filter-tabs .fft-btn');
+            const photoBtn = $('#format-filter-tabs .fft-btn[data-fmt-tab="photo"]');
+            if (photoBtn && (state.formatTab === 'video' || state.formatTab === 'audio')) {
+                tabs.forEach(b => b.classList.remove('active'));
+                photoBtn.classList.add('active');
+                state.formatTab = 'photo';
+            }
         }
 
         const formats = data.formats || [];
@@ -466,11 +621,14 @@
         if (!wrap) return;
         wrap.innerHTML = '';
 
+        const isImg = (f) => f.media_kind === 'image' || ['jpg', 'jpeg', 'png', 'webp', 'avif'].includes((f.ext || '').toLowerCase()) || (f.label && f.label.toLowerCase().includes('photo'));
         let displayedPresets = presets;
         if (state.formatTab === 'video') {
-            displayedPresets = presets.filter(f => !f.audio_only && f.tier !== 'audio' && f.ext !== 'mp3' && f.ext !== 'm4a');
+            displayedPresets = presets.filter(f => !f.audio_only && f.tier !== 'audio' && f.ext !== 'mp3' && f.ext !== 'm4a' && !isImg(f));
         } else if (state.formatTab === 'audio') {
-            displayedPresets = presets.filter(f => f.audio_only || f.tier === 'audio' || f.ext === 'mp3' || f.ext === 'm4a' || (f.label && f.label.toLowerCase().includes('audio')));
+            displayedPresets = presets.filter(f => (f.audio_only || f.tier === 'audio' || f.ext === 'mp3' || f.ext === 'm4a' || (f.label && f.label.toLowerCase().includes('audio'))) && !isImg(f));
+        } else if (state.formatTab === 'photo') {
+            displayedPresets = presets.filter(f => isImg(f));
         }
 
         if (!displayedPresets.length) {
@@ -491,7 +649,14 @@
             fmt._pidx = `preset-${idx}`;
             const iconPrefix = isMax ? '⚡ ' : '';
             const approxPrefix = fmt.needs_merge ? '~' : '';
-            const size = fmt.filesize_bytes ? `<span class="q-size">${approxPrefix}${formatBytes(fmt.filesize_bytes)}</span>` : '';
+            let size = '';
+            if (fmt.filesize_bytes) {
+                size = `<span class="q-size">${approxPrefix}${formatBytes(fmt.filesize_bytes)}</span>`;
+            } else if (fmt.sublabel && !fmt.audio_only) {
+                size = `<span class="q-size q-dim">${esc(fmt.sublabel)}</span>`;
+            } else if (isImg(fmt) && !fmt.audio_only) {
+                size = `<span class="q-size q-dim">UHD</span>`;
+            }
             pill.innerHTML = `${iconPrefix}${esc(fmt.label)}${size}`;
             pill.title = isMax
                 ? 'Maximum Quality Fully Enhanced — Highest resolution, 60fps/HDR & highest audio bitrate'
@@ -535,10 +700,13 @@
         // Auto-select preferred quality: for video links (TikTok, Instagram, YouTube, etc.),
         // default to Maximum Quality (Enhanced) / highest resolution video, not MP3 audio!
         const pq = (state.settings?.preferred_quality || 'max').toLowerCase();
-        const videoPresets = presets.filter(f => !f.audio_only && f.tier !== 'audio');
+        const photoPresets = presets.filter(f => isImg(f));
+        const videoPresets = presets.filter(f => !f.audio_only && f.tier !== 'audio' && !isImg(f));
         let preferred = null;
 
-        if (videoPresets.length > 0) {
+        if (photoPresets.length > 0 && (state.formatTab === 'photo' || videoPresets.length === 0)) {
+            preferred = photoPresets.find(f => (f.label && f.label.toLowerCase().includes('uhd')) || (f.label && f.label.toLowerCase().includes('max')) || f.recommended) || photoPresets[0];
+        } else if (videoPresets.length > 0) {
             // Video streams exist: ALWAYS prioritize highest/max quality video
             if (pq === 'max' || pq === 'best' || pq === 'audio') {
                 preferred = videoPresets.find(f => (f.label && f.label.toLowerCase().includes('max quality')) || f.recommended) || videoPresets[0];
@@ -581,6 +749,32 @@
 
         const label = $('#download-now-text');
         if (label) label.textContent = `Download ${fmt.sublabel || fmt.label || ''}`.trim();
+
+        // Dynamically update the preview thumbnail when selecting different photo slides / formats
+        const isPhotoFmt = (state.currentResult?.media_kind === 'image')
+            || (fmt.ext && ['jpg', 'jpeg', 'png', 'webp', 'avif'].includes(fmt.ext.toLowerCase()))
+            || (fmt.label && fmt.label.toLowerCase().includes('photo'));
+
+        if (isPhotoFmt && fmt.url && !fmt.audio_only) {
+            const thumb = $('#result-thumb');
+            const photoDim = $('#result-photo-dim');
+            if (fmt.sublabel && photoDim) {
+                photoDim.textContent = fmt.sublabel;
+                photoDim.classList.remove('hidden');
+            }
+            if (thumb && thumb.dataset.currentFmtUrl !== fmt.url) {
+                thumb.dataset.currentFmtUrl = fmt.url;
+                thumb.dataset.origSrc = fmt.url;
+                const needsProxy = fmt.url.includes('cdninstagram.com')
+                    || fmt.url.includes('fbcdn.net')
+                    || fmt.url.includes('tiktokcdn.com')
+                    || fmt.url.includes('tikwm.com')
+                    || fmt.url.includes('twimg.com')
+                    || fmt.url.includes('pinimg.com');
+                thumb.src = needsProxy ? `/api/proxy-image?url=${encodeURIComponent(fmt.url)}` : fmt.url;
+                thumb.closest('.media-thumb-wrap')?.classList.remove('no-thumb');
+            }
+        }
     }
 
     function setupResultCard() {
@@ -616,7 +810,16 @@
         const thumb = $('#result-thumb');
         if (thumb) {
             thumb.addEventListener('error', () => {
+                const origSrc = thumb.dataset.origSrc || thumb.src;
+                // If direct load failed and we haven't tried proxy yet, try via local proxy
+                if (origSrc && !thumb.src.includes('/api/proxy-image')) {
+                    thumb.src = `/api/proxy-image?url=${encodeURIComponent(origSrc)}`;
+                    return;
+                }
                 thumb.closest('.media-thumb-wrap')?.classList.add('no-thumb');
+            });
+            thumb.addEventListener('load', () => {
+                thumb.closest('.media-thumb-wrap')?.classList.remove('no-thumb');
             });
         }
     }
@@ -642,21 +845,24 @@
         // A merged (video+audio) selection has no single URL containing both
         // tracks — fmt.url points at the video-only stream, so handing it to
         // the backend as a fallback would produce a muted download.
-        const selfContained = Boolean(fmt.url) && !fmt.needs_merge && fmt.has_audio !== false;
+        const isPhoto = (r.media_kind === 'image') || (fmt.media_kind === 'image') || ['jpg', 'jpeg', 'png', 'webp', 'avif'].includes((fmt.ext || '').toLowerCase()) || (fmt.label && fmt.label.toLowerCase().includes('photo'));
+        const selfContained = Boolean(fmt.url) && (isPhoto || (!fmt.needs_merge && fmt.has_audio !== false));
 
         const res = await api('/api/download', 'POST', {
             video_url: r.url,
             format_id: formatId,
             direct_url: selfContained ? fmt.url : '',
             needs_merge: !!fmt.needs_merge,
-            has_audio: fmt.has_audio !== false,
+            has_audio: isPhoto ? false : fmt.has_audio !== false,
             title: r.title || '',
             format_label: fmt.label || '',
             thumbnail: r.thumbnail || '',
             platform: r.platform || r.extractor || r.source_platform || '',
             quality: fmt.sublabel || (fmt.label ? fmt.label.split(' ')[0] : ''),
-            duration: durVal,
+            duration: isPhoto ? 0 : durVal,
             total_bytes: fmt.filesize_bytes || fmt.size || 0,
+            media_kind: isPhoto ? 'image' : (r.media_kind || 'video'),
+            format_ext: fmt.ext || (isPhoto ? 'jpg' : ''),
         });
 
         if (dlBtn) dlBtn.disabled = false;
@@ -1245,10 +1451,11 @@
             actionsHTML = copyBtn + `<button class="btn-retry-dl" title="Retry download" onclick="window._retryDl('${esc(dl.id)}')">↻ Retry</button>`;
         }
 
-        let thumbHTML = `<div class="dl-thumb-fallback">▶</div>`;
+        const isPhotoItem = (dl.media_kind === 'image') || (dl.format_ext && ['jpg', 'jpeg', 'png', 'webp', 'avif'].includes(dl.format_ext.toLowerCase()));
+        let thumbHTML = `<div class="dl-thumb-fallback">${isPhotoItem ? '📷' : '▶'}</div>`;
         if (dl.thumbnail) {
-            thumbHTML = `<img src="${esc(dl.thumbnail)}" alt="" onerror="this.style.display='none';this.nextElementSibling.style.display='grid'">
-                         <div class="dl-thumb-fallback" style="display:none">▶</div>`;
+            thumbHTML = `<img src="${esc(dl.thumbnail)}" alt="" referrerpolicy="no-referrer" onerror="if(!this.src.includes('/api/proxy-image')){this.src='/api/proxy-image?url='+encodeURIComponent('${esc(dl.thumbnail)}');}else{this.style.display='none';this.nextElementSibling.style.display='grid'}">
+                         <div class="dl-thumb-fallback" style="display:none">${isPhotoItem ? '📷' : '▶'}</div>`;
         }
 
         // Download mode badge
@@ -1290,7 +1497,10 @@
                 ? `${formatBytes(Math.min(dl.downloaded_bytes, dl.total_bytes))} / ${totFormatted}`
                 : (dl.downloaded_bytes > 0 ? `${dlFormatted}` : '—');
 
-            detailsHTML = `<span>${formatSpeed(dl.speed_bps)}${etaText}</span>
+            const speedStr = (dl.speed_bps && dl.speed_bps > 0)
+                ? formatSpeed(dl.speed_bps)
+                : (pct > 0 ? 'Downloading…' : 'Starting…');
+            detailsHTML = `<span>${speedStr}${etaText}</span>
                            <span>${sizeDisplay}</span>`;
         } else if (isPaused) {
             const dlFormatted = formatBytes(dl.downloaded_bytes);
@@ -1357,6 +1567,17 @@
             nameEl.textContent = dl.title;
             nameEl.title = dl.title;
         }
+
+        const thumbWrap = el.querySelector('.dl-thumb-mini');
+        if (thumbWrap && dl.thumbnail) {
+            const currentImg = thumbWrap.querySelector('img');
+            if (!currentImg || currentImg.getAttribute('data-src') !== dl.thumbnail) {
+                thumbWrap.innerHTML = `
+                    <img data-src="${esc(dl.thumbnail)}" src="${esc(dl.thumbnail)}" alt="" referrerpolicy="no-referrer" onerror="if(!this.src.includes('/api/proxy-image')&&!this.src.includes('/api/thumbnail')){this.src='/api/proxy-image?url='+encodeURIComponent('${esc(dl.thumbnail)}');}else{this.style.display='none';this.nextElementSibling.style.display='grid'}">
+                    <div class="dl-thumb-fallback" style="display:none">${isPhotoItem ? '📷' : '▶'}</div>
+                `;
+            }
+        }
     }
 
     // ── Render Recent Grid (Home page) ─────────
@@ -1413,15 +1634,15 @@
 
             const thumbWrapClass = dl.thumbnail ? '' : 'no-img';
 
+            const isPhotoRecent = (dl.media_kind === 'image') || (dl.format_ext && ['jpg', 'jpeg', 'png', 'webp', 'avif'].includes(dl.format_ext.toLowerCase()));
+
             card.innerHTML = `
                 <button class="btn-recent-close" title="Remove from history" type="button" aria-label="Remove">×</button>
                 <div class="recent-thumb-wrap ${thumbWrapClass}">
-                    ${dl.thumbnail ? `<img src="${esc(dl.thumbnail)}" alt="">` : ''}
-                    <div class="recent-thumb-fallback">▶</div>
-                    <div class="recent-play-overlay">
-                        <div class="recent-play-btn">${FOLDER_ICON}</div>
-                    </div>
-                    ${dl.duration ? `<span class="recent-dur">${formatDuration(dl.duration)}</span>` : ''}
+                    ${dl.thumbnail ? `<img src="${esc(dl.thumbnail)}" alt="" referrerpolicy="no-referrer" onerror="if(!this.src.includes('/api/proxy-image')){this.src='/api/proxy-image?url='+encodeURIComponent('${esc(dl.thumbnail)}');}else{this.style.display='none'}">` : ''}
+                    <div class="recent-thumb-fallback">${isPhotoRecent ? '📷' : '▶'}</div>
+                    ${isPhotoRecent ? '' : `<div class="recent-play-overlay"><div class="recent-play-btn">${FOLDER_ICON}</div></div>`}
+                    ${dl.duration && !isPhotoRecent ? `<span class="recent-dur">${formatDuration(dl.duration)}</span>` : ''}
                 </div>
                 <div class="recent-card-body">
                     <div class="recent-card-title" title="${esc(dl.title)}">${esc(dl.title)}</div>
@@ -1573,7 +1794,7 @@
         await loadBrowsers(data.cookies_browser || '');
 
         // Highlight preferred quality dropdown & pills
-        const pq = (data.preferred_quality || 'best').toLowerCase();
+        const pq = (data.preferred_quality || '1080p').toLowerCase();
         const pqSelect = $('#setting-preferred-quality');
         if (pqSelect) pqSelect.value = pq;
         $$('#quality-pref-pills .qp-pill').forEach(p => {
@@ -1691,6 +1912,110 @@
             });
         }
 
+        // Refresh Extension status, clean path, and installed browser actions
+        async function refreshExtensionStatus() {
+            const pathInput = $('#ext-folder-path-input');
+            const badge = $('#ext-connection-badge');
+            const badgeText = $('#ext-connection-text');
+            try {
+                const res = await api('/api/extension/status', 'GET');
+                if (res && res.ok) {
+                    if (pathInput && res.path) pathInput.value = res.path;
+                    if (badge && badgeText) {
+                        badge.classList.toggle('is-offline', !res.connected);
+                        badge.classList.toggle('is-connected', Boolean(res.connected));
+                        badgeText.textContent = res.connected
+                            ? (res.extension_version ? `Connected · v${res.extension_version}` : 'Extension Connected')
+                            : 'Ready to Install (Not Loaded Yet)';
+                    }
+                    if (Array.isArray(res.browsers)) {
+                        const byId = {};
+                        res.browsers.forEach(b => { byId[b.id] = b; });
+                        $$('.ext-browser-btn[data-browser]').forEach(btn => {
+                            const info = byId[btn.dataset.browser];
+                            if (info) {
+                                btn.classList.toggle('is-missing', !info.installed);
+                                btn.title = info.installed
+                                    ? `Open ${info.extensions_url} & copy extension path`
+                                    : `${info.name} not detected — click to copy path`;
+                            }
+                        });
+                    }
+                }
+            } catch (_) {}
+        }
+        window.refreshExtensionStatus = refreshExtensionStatus;
+
+        window.addEventListener('focus', () => {
+            if (state.currentPage === 'extension') {
+                refreshExtensionStatus();
+            }
+        });
+
+        // Open & highlight the extension folder straight from Settings or Extension Page
+        $$('.btn-open-extension-folder, #btn-open-extension-folder, #btn-open-extension-folder-page').forEach(btn => {
+            btn.addEventListener('click', async () => {
+                const res = await api('/api/reveal/extension', 'POST', { open: true, copy_path: true });
+                if (!res || !res.ok) {
+                    toast((res && res.message) || 'Could not open the extension folder.');
+                } else {
+                    const pathInput = $('#ext-folder-path-input');
+                    if (pathInput && res.path) pathInput.value = res.path;
+                    toast(res.copied ? 'Folder highlighted in Explorer & path copied!' : 'Extension folder highlighted — drag it onto Chrome Extensions.');
+                }
+            });
+        });
+
+        // Copy clean extension path directly to clipboard
+        const btnCopyExtPath = $('#btn-copy-extension-path');
+        if (btnCopyExtPath) {
+            btnCopyExtPath.addEventListener('click', async () => {
+                const res = await api('/api/extension/copy-path', 'POST', { to_desktop: false });
+                const pathInput = $('#ext-folder-path-input');
+                if (res && res.path && pathInput) pathInput.value = res.path;
+                if ((!res || !res.copied) && pathInput && pathInput.value && navigator.clipboard && navigator.clipboard.writeText) {
+                    try { await navigator.clipboard.writeText(pathInput.value); } catch (_) {}
+                }
+                const orig = btnCopyExtPath.textContent;
+                btnCopyExtPath.textContent = 'Copied!';
+                setTimeout(() => { btnCopyExtPath.textContent = orig; }, 1800);
+                toast((res && res.message) || 'Extension path copied to clipboard.');
+            });
+        }
+
+        // Copy clean Savitar-Extension folder to Desktop for effortless drag & drop
+        $$('.btn-save-extension-desktop, #btn-save-extension-desktop').forEach(btn => {
+            btn.addEventListener('click', async () => {
+                const res = await api('/api/extension/copy-path', 'POST', { to_desktop: true });
+                if (res && res.ok) {
+                    const pathInput = $('#ext-folder-path-input');
+                    if (pathInput && res.path) pathInput.value = res.path;
+                    toast(res.message || 'Saved Savitar-Extension to Desktop & copied path!');
+                } else {
+                    toast((res && res.message) || 'Could not copy extension folder to Desktop.');
+                }
+            });
+        });
+
+        // 1-Click open browser extensions page + copy path
+        $$('.ext-browser-btn[data-browser]').forEach(btn => {
+            btn.addEventListener('click', async () => {
+                const browserId = btn.dataset.browser || 'chrome';
+                const res = await api('/api/extension/open-browser', 'POST', {
+                    browser: browserId,
+                    copy_path: true,
+                    reveal_folder: false
+                });
+                const pathInput = $('#ext-folder-path-input');
+                if (res && res.path && pathInput) pathInput.value = res.path;
+                if (res && res.ok) {
+                    toast('Opened Extensions & copied path! Turn ON Developer mode -> Load unpacked -> Ctrl+V -> Enter.');
+                } else {
+                    toast((res && res.message) || 'Path copied — open chrome://extensions and press Ctrl+V.');
+                }
+            });
+        });
+
         // Keep the save-location hint in sync while typing
         const folderInput = $('#setting-folder');
         if (folderInput) {
@@ -1779,7 +2104,7 @@
         const autostartToggle = $('#setting-autostart');
         const pqSelect = $('#setting-preferred-quality');
         const activePill = $('#quality-pref-pills .qp-pill.active');
-        const preferredQuality = pqSelect ? pqSelect.value : (activePill ? activePill.dataset.qval : 'best');
+        const preferredQuality = pqSelect ? pqSelect.value : (activePill ? activePill.dataset.qval : '1080p');
         const slSelect = $('#setting-speed-limit');
         const speedLimitKbps = slSelect ? parseInt(slSelect.value, 10) || 0 : 0;
         const concSlider = $('#setting-concurrency');
@@ -2108,10 +2433,20 @@
         const btn = $('#btn-playlist-extract');
         const pasteBtn = $('#btn-playlist-paste');
         const clearBtn = $('#btn-playlist-clear-url');
+        const cancelPlBtn = $('#btn-cancel-playlist-extract');
         const dlBtn = $('#btn-download-playlist');
         const selectAllCb = $('#pl-select-all');
         const searchInput = $('#pl-search-input');
         const errSettingsBtn = $('#btn-playlist-error-settings');
+
+        // Cancel button in playlist skeleton
+        if (cancelPlBtn) {
+            cancelPlBtn.addEventListener('click', () => {
+                cancelActiveExtraction();
+                hideAllPlaylistViews();
+                input.focus();
+            });
+        }
 
         // Paste button
         if (pasteBtn && input) {
@@ -2134,6 +2469,7 @@
         // Clear button
         if (clearBtn && input) {
             clearBtn.addEventListener('click', () => {
+                cancelActiveExtraction();
                 input.value = '';
                 updatePlaylistClearBtn();
                 hideAllPlaylistViews();
@@ -2143,7 +2479,12 @@
 
         function updatePlaylistClearBtn() {
             if (!clearBtn || !input) return;
-            clearBtn.classList.toggle('hidden', !input.value.trim());
+            const hasVal = Boolean(input.value.trim());
+            clearBtn.classList.toggle('hidden', !hasVal);
+            if (!hasVal && (activeExtractController || activeExtractId)) {
+                cancelActiveExtraction();
+                hideAllPlaylistViews();
+            }
         }
 
         let plPasteDebounce = null;
@@ -2295,18 +2636,35 @@
         const url = (urlOverride || input?.value || '').trim();
         if (!url) return;
 
+        cancelActiveExtraction();
+
         hideAllPlaylistViews();
         $('#playlist-skeleton')?.classList.remove('hidden');
 
         const btn = $('#btn-playlist-extract');
         if (btn) btn.disabled = true;
 
+        activeExtractController = new AbortController();
+        activeExtractId = 'pl_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
+
         const scanLimitEl = $('#playlist-scan-limit');
         const maxItems = scanLimitEl ? (parseInt(scanLimitEl.value, 10)) : 100;
-        const data = await api('/api/playlist/extract', 'POST', { url, max_items: isNaN(maxItems) ? 100 : maxItems });
+        const data = await api(
+            '/api/playlist/extract',
+            'POST',
+            { url, max_items: isNaN(maxItems) ? 100 : maxItems, extract_id: activeExtractId },
+            activeExtractController.signal
+        );
+
+        activeExtractController = null;
+        activeExtractId = null;
 
         if (btn) btn.disabled = false;
         $('#playlist-skeleton')?.classList.add('hidden');
+
+        if (data.aborted) {
+            return;
+        }
 
         if (data.ok && data.entries && data.entries.length) {
             state.playlistResult = data;
@@ -2934,6 +3292,14 @@
         if (checkAppUpdateBtn) {
             checkAppUpdateBtn.addEventListener('click', () => checkAppUpdate(true));
         }
+
+        // Immediately sync displayed version from local backend (works offline too)
+        api('/api/app/version').then(res => {
+            if (res && res.version) {
+                if (appVersionEl) appVersionEl.textContent = `v${res.version}`;
+                if (heroVersionEl) heroVersionEl.textContent = `v${res.version}`;
+            }
+        }).catch(() => {});
 
         // Automatic background check 2.5 seconds after app startup
         setTimeout(() => checkAppUpdate(false), 2500);

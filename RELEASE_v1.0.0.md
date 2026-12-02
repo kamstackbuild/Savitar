@@ -24,7 +24,7 @@
 
 | Asset Name | Architecture | Type | File Size | SHA256 Checksum |
 | :--- | :--- | :--- | :--- | :--- |
-| **`Savitar-Setup-v1.0.0.exe`** | Windows x64 | Standalone Installer | 387.3 MB | `127cc2baa53d983c760aadc84099955d60b502ad6fcf2158b0d235c6f2faeae6` |
+| **`Savitar-Setup-v1.0.0.exe`** | Windows x64 | Standalone Installer | 349.5 MB (366,482,944 bytes) | `5A2D02C6417C524AF852D7A25545507FFFFAB0DE678BEED4B6EB41C7A573EFFB` |
 
 ---
 
@@ -36,7 +36,7 @@ Get-FileHash -Path "Savitar-Setup-v1.0.0.exe" -Algorithm SHA256
 ```
 Expected output:
 ```text
-127cc2baa53d983c760aadc84099955d60b502ad6fcf2158b0d235c6f2faeae6
+5A2D02C6417C524AF852D7A25545507FFFFAB0DE678BEED4B6EB41C7A573EFFB
 ```
 
 ---

@@ -36,12 +36,16 @@ def detect_installed_browsers() -> list[dict]:
     for b in BROWSERS:
         path = paths.get(b['id'])
         available = path is not None and os.path.exists(path)
-        browsers.append({'id': b['id'], 'name': b['name'], 'available': available})
+        item = {'id': b['id'], 'name': b['name'], 'available': available}
+        if sys.platform == 'win32' and b['id'] == 'chrome':
+            item['note'] = 'App-Bound Encryption protected on Windows (use cookies.txt or Firefox)'
+            item['app_bound_encrypted'] = True
+        browsers.append(item)
 
     return browsers
 
 async def test_browser_cookies(browser_id: str) -> dict:
-    test_url = "https://www.tiktok.com/@tiktok/video/7106594312292453675"
+    test_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
 
     argv = [
         *ytdlp_argv(),
@@ -62,6 +66,17 @@ async def test_browser_cookies(browser_id: str) -> dict:
         if proc.returncode == 0:
             return {"ok": True, "message": "Cookies accessed successfully"}
         stderr = (stderr_b or b"").decode("utf-8", "replace")
+        low = stderr.lower()
+        if "failed to decrypt with dpapi" in low or "app-bound encryption" in low:
+            return {
+                "ok": False,
+                "message": "Google Chrome on Windows blocks direct cookie access via App-Bound Encryption (Chrome 127+). Please export your cookies using a cookies.txt file or select Mozilla Firefox.",
+            }
+        if "could not copy chrome cookie database" in low:
+            return {
+                "ok": False,
+                "message": f"{browser_id.capitalize()} database is locked while the browser is running. Close the browser or use an exported cookies.txt file.",
+            }
         return {"ok": False, "message": f"Failed to access cookies: {stderr.strip()}"}
     except Exception as e:
         return {"ok": False, "message": str(e)}

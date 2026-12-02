@@ -29,4 +29,4 @@ Get-FileHash -Path "Savitar-Setup-v1.0.0.exe" -Algorithm SHA256
 
 ## Scope
 
-This policy covers the Savitar Desktop application and its official installer distributed through [GitHub Releases](https://github.com/kamstackbuild/Savitar-Desktop/releases).
+This policy covers the Savitar Desktop application and its official installer distributed through [GitHub Releases](https://github.com/kamstackbuild/Savitar/releases).

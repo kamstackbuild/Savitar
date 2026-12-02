@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import weakref
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
@@ -68,6 +69,21 @@ class TikTokDownloaderAdapter:
         self.version = upstream_version
         self.enabled = enabled
         self._timeout = DEFAULT_TIMEOUT_SECONDS
+        self._clients: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient] = weakref.WeakKeyDictionary()
+
+    def _get_client(self) -> httpx.AsyncClient:
+        """Return a shared keepalive-pooled AsyncClient bound to the current event loop."""
+        loop = asyncio.get_running_loop()
+        client = self._clients.get(loop)
+        if client is None or getattr(client, "is_closed", False):
+            client = httpx.AsyncClient(
+                follow_redirects=True,
+                timeout=self._timeout,
+                verify=True,
+                limits=httpx.Limits(max_keepalive_connections=10, max_connections=20),
+            )
+            self._clients[loop] = client
+        return client
 
     async def extract(
         self,
@@ -122,13 +138,13 @@ class TikTokDownloaderAdapter:
     ) -> Dict[str, Any]:
         """Fetch media data using TikWM API or TikTok's web JSON/HTML APIs."""
         # 1. Primary fast & unblocked gateway: TikWM API
+        client = self._get_client()
         try:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=self._timeout, verify=True) as client:
-                resp = await client.post("https://www.tikwm.com/api/", data={"url": url})
-                if resp.status_code == 200:
-                    data = resp.json()
-                    if data.get("code") == 0 and data.get("data"):
-                        return data["data"]
+            resp = await client.post("https://www.tikwm.com/api/", data={"url": url})
+            if resp.status_code == 200:
+                data = resp.json()
+                if data.get("code") == 0 and data.get("data"):
+                    return data["data"]
         except Exception as exc:
             logger.debug(f"TikWM API failed for {url}: {exc}")
 
@@ -140,32 +156,31 @@ class TikTokDownloaderAdapter:
             "Referer": "https://www.tiktok.com/",
         }
 
-        async with httpx.AsyncClient(follow_redirects=True, timeout=self._timeout, verify=True) as client:
-            try:
-                resp = await client.get(url, headers=headers)
-                if resp.status_code == 404:
-                    raise ExtractError(
-                        ErrorCode.UNSUPPORTED_SITE,
-                        "This TikTok video has been removed or is unavailable.",
-                        debug="platform=tiktok; 404",
-                    )
+        try:
+            resp = await client.get(url, headers=headers)
+            if resp.status_code == 404:
+                raise ExtractError(
+                    ErrorCode.UNSUPPORTED_SITE,
+                    "This TikTok video has been removed or is unavailable.",
+                    debug="platform=tiktok; 404",
+                )
 
-                final_url = str(resp.url)
-                html_text = resp.text
+            final_url = str(resp.url)
+            html_text = resp.text
 
-                extracted = self._parse_tiktok_html(html_text, final_url)
-                if extracted:
-                    return extracted
+            extracted = self._parse_tiktok_html(html_text, final_url)
+            if extracted:
+                return extracted
 
-                vid_id = self._extract_video_id(final_url) or self._extract_video_id(url)
-                if vid_id:
-                    api_data = await self._fetch_item_info_api(client, vid_id)
-                    if api_data:
-                        return api_data
-            except ExtractError:
-                raise
-            except Exception as exc:
-                logger.debug(f"TikTok web scrape failed for {url}: {exc}")
+            vid_id = self._extract_video_id(final_url) or self._extract_video_id(url)
+            if vid_id:
+                api_data = await self._fetch_item_info_api(client, vid_id)
+                if api_data:
+                    return api_data
+        except ExtractError:
+            raise
+        except Exception as exc:
+            logger.debug(f"TikTok web scrape failed for {url}: {exc}")
 
         raise ExtractError(
             ErrorCode.EXTRACTOR_FAILED,
@@ -406,37 +421,69 @@ class TikTokDownloaderAdapter:
             )
 
         # 3. Check for Photo Album / Slideshow images
+        tikwm_images = raw.get("images") or []
         image_post = raw.get("imagePost", {}) or raw.get("image_post_info", {})
         images_list = []
         if isinstance(image_post, dict):
             images_list = image_post.get("images", []) or []
 
+        all_photo_items: list[tuple[str, int, int]] = []
+        if isinstance(tikwm_images, list):
+            for item in tikwm_images:
+                if isinstance(item, str) and item.strip():
+                    abs_u = _abs_url(item.strip())
+                    if abs_u:
+                        all_photo_items.append((abs_u, 0, 0))
+                elif isinstance(item, dict):
+                    u = item.get("display_image", {}).get("url_list", [None])[0] or item.get("url")
+                    w = item.get("display_image", {}).get("width") or item.get("width") or item.get("imageWidth") or 0
+                    h = item.get("display_image", {}).get("height") or item.get("height") or item.get("imageHeight") or 0
+                    abs_u = _abs_url(u) if u else None
+                    if abs_u:
+                        all_photo_items.append((abs_u, int(w) if isinstance(w, (int, float)) else 0, int(h) if isinstance(h, (int, float)) else 0))
+
+        if not all_photo_items and images_list:
+            for item in images_list:
+                if isinstance(item, dict):
+                    u = item.get("display_image", {}).get("url_list", [None])[0] or item.get("url")
+                    w = item.get("display_image", {}).get("width") or item.get("width") or item.get("imageWidth") or 0
+                    h = item.get("display_image", {}).get("height") or item.get("height") or item.get("imageHeight") or 0
+                    abs_u = _abs_url(u) if u else None
+                    if abs_u:
+                        all_photo_items.append((abs_u, int(w) if isinstance(w, (int, float)) else 0, int(h) if isinstance(h, (int, float)) else 0))
+                elif isinstance(item, str) and item.strip():
+                    abs_u = _abs_url(item.strip())
+                    if abs_u:
+                        all_photo_items.append((abs_u, 0, 0))
+
         media_kind = "video"
-        if not formats and images_list:
+        if all_photo_items:
             media_kind = "image"
-            for i, img in enumerate(images_list, 1):
-                img_url = (
-                    img.get("display_image", {}).get("url_list", [None])[0]
-                    if isinstance(img, dict)
-                    else None
-                )
-                if img_url:
-                    formats.append(
-                        MediaFormat(
-                            label=f"Photo {i}",
-                            quality_rank=1000,
-                            ext="jpg",
-                            mime="image/jpeg",
-                            filesize_bytes=None,
-                            has_audio=False,
-                            url=img_url,
-                            format_id="best",
-                            kind="preset",
-                            tier="best",
-                            sublabel=f"Image {i}",
-                            recommended=(i == 1),
-                        )
+            if not thumbnail:
+                thumbnail = all_photo_items[0][0]
+            photo_formats = []
+            for i, (img_url, w, h) in enumerate(all_photo_items, 1):
+                res_str = f"{w}×{h}" if (w and h) else "UHD"
+                photo_formats.append(
+                    MediaFormat(
+                        label=f"Photo {i} - UHD Original Photo",
+                        quality_rank=h or 2160,
+                        ext="jpg",
+                        mime="image/jpeg",
+                        filesize_bytes=None,
+                        has_audio=False,
+                        url=img_url,
+                        format_id=f"tiktok_photo_{i}",
+                        expires_at=parse_expiry(img_url),
+                        kind="preset",
+                        tier="best",
+                        sublabel=res_str,
+                        height=h or 2160,
+                        recommended=(i == 1),
+                        needs_merge=False,
                     )
+                )
+            formats = photo_formats + [f for f in formats if f.audio_only]
 
         if not formats:
             raise ExtractError(

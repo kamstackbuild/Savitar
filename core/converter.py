@@ -92,7 +92,9 @@ async def convert_file(
                 "message": "Conversion engine is required. Please check Settings > Engine.",
             }
 
-    target_ext = target_format.lower().lstrip(".")
+    target_ext = target_format.lower().lstrip(".").strip()
+    if target_ext not in (AUDIO_FORMATS | VIDEO_FORMATS):
+        return {"ok": False, "message": f"Unsupported target format: {target_format}"}
     src = Path(source_path)
 
     # Output directory: {Downloads}/Savitar/Converted
