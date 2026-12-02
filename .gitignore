@@ -39,19 +39,46 @@ bin/
 *.ytdl
 *.aria2
 
-# Environments
+# Environments & secrets
 .env
-.venv
+.env.*
+!.env.example
+.venv/
+venv_build/
 env/
 venv/
 ENV/
 env.bak/
 venv.bak/
+*.pem
+*.key
+*.p12
+*.pfx
 
-# IDE & OS
+# Local runtime & user data
+cookies.txt
+settings.json
+downloads_history.json
+update_state.json
+
+# Test, IDE, AI tool configs & OS
+.pytest_cache/
 .vscode/
 .idea/
+.agent/
+.agents/
+.gemini/
+.claude/
+.cursor/
+AGENTS.md
+CLAUDE.md
+GEMINI.md
 .DS_Store
 Thumbs.db
 *.tmp
 *.log
+
+# Local release-helper scripts
+upload_release.ps1
+upload_release.bat
+social_preview.html
