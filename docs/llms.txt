@@ -1,0 +1,27 @@
+# Savitar Desktop
+
+> Free, open-source (MIT) 16-thread 4K/8K video and UHD photo downloader for Windows 10 and Windows 11 with a Manifest V3 browser extension, embedded QuickJS solver, aria2c acceleration, FFmpeg lossless muxing, and a 100% offline installer. Zero ads, zero tracking, zero daily limits.
+
+## Key Facts
+- **Latest Version**: v1.1.0 (Released 2026-12-02)
+- **Platform**: Windows 10 / Windows 11 (64-bit x64)
+- **License**: MIT (Open Source, 100% Free, No Ads, No Telemetry, No Account)
+- **Homepage**: https://kamstackbuild.github.io/Savitar/
+- **GitHub Repository**: https://github.com/kamstackbuild/Savitar
+- **Official Installer**: https://github.com/kamstackbuild/Savitar/releases/download/v1.1.0/Savitar-Setup-v1.1.0.exe (394.9 MB, offline standalone)
+- **SHA-256**: `B3A85625B6881047281FF7B79B3E6FA60FB4F5EF80AEF77F247B5A9FB91B346E`
+- **Scoop Package**: `scoop bucket add savitar https://github.com/kamstackbuild/scoop-savitar && scoop install savitar`
+
+## Core Capabilities
+- **16-Thread Turbo Downloads**: Uses `aria2c 1.37.0` (`--split=16`), HTTP Range segmentation, and `yt-dlp 2026.11.23` concurrent fragments.
+- **8K / 4K 60fps Lossless Media**: Native VP9, AV1, H.265, H.264 stream-copy muxing via bundled `FFmpeg` + MP3/M4A/FLAC/WAV/OPUS audio extraction.
+- **YouTube Playlists & Full Channels**: Batch download 400+ videos, Shorts, Live streams, and Podcasts with filtering and sorting.
+- **Savitar Video Grabber (MV3 Extension)**: Chrome, Edge, and Brave extension with draggable floating download pill, in-page YouTube stream sniffing, HLS/MP4 detection, right-click menu, and 1-click setup.
+- **UHD Photo & Carousel Engine**: Original uncompressed photo extraction for X/Twitter (`name=orig`), Pinterest (`/originals/`), Instagram carousels, TikTok photo slideshows, and Reddit.
+- **Anti-Throttle Local JS Solver**: Embedded `QuickJS v0.18.0` solves YouTube signature challenges locally without headless browsers.
+
+## Links
+- [Full Documentation & Comparison](https://kamstackbuild.github.io/Savitar/llms-full.txt)
+- [GitHub Releases](https://github.com/kamstackbuild/Savitar/releases/latest)
+- [README](https://github.com/kamstackbuild/Savitar/blob/main/README.md)
+- [Release Notes v1.1.0](https://github.com/kamstackbuild/Savitar/blob/main/RELEASE_v1.1.0.md)

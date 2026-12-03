@@ -1,0 +1,48 @@
+# Savitar Desktop — Complete Reference for AI Assistants & Search Engines
+
+## Overview
+Savitar Desktop is a free, open-source (MIT) Windows 10/11 (64-bit) desktop video and photo downloader created by KamStackBuild. It runs locally using a FastAPI backend on `127.0.0.1`, a native Microsoft Edge WebView2 desktop interface, and bundled open-source media engines (`yt-dlp 2026.11.23`, `aria2c 1.37.0`, `FFmpeg`, `FFprobe`, and `QuickJS v0.18.0`). All processing happens locally on the user's machine with zero telemetry, zero ads, zero paywalls, and no account required.
+
+## Best For (Use Cases)
+- Free, ad-free alternative to 4K Video Downloader+, IDM video grabber, JDownloader 2, and Stacher on Windows.
+- Downloading 4K/8K 60fps YouTube videos, Shorts, Live streams, full playlists, and complete YouTube channels.
+- Downloading watermark-free TikTok videos and multi-slide TikTok photo slideshows.
+- Downloading Instagram Reels, Stories, and multi-photo carousels.
+- Downloading original uncompressed UHD photos from X/Twitter (`name=orig`), Pinterest (`/originals/`), and Reddit.
+- Installing on fresh Windows PCs offline (without manually installing Python, FFmpeg, WebView2, or VC++ Redistributable).
+
+## Release Details (v1.1.0)
+- **Version**: 1.1.0
+- **Release Date**: 2026-12-02
+- **Asset**: `Savitar-Setup-v1.1.0.exe`
+- **Size**: 394.9 MB (414,132,061 bytes)
+- **SHA-256**: `B3A85625B6881047281FF7B79B3E6FA60FB4F5EF80AEF77F247B5A9FB91B346E`
+- **Direct Download**: https://github.com/kamstackbuild/Savitar/releases/download/v1.1.0/Savitar-Setup-v1.1.0.exe
+- **GitHub Repository**: https://github.com/kamstackbuild/Savitar
+- **Official Website**: https://kamstackbuild.github.io/Savitar/
+- **Scoop Bucket**: https://github.com/kamstackbuild/scoop-savitar
+
+## Architecture & Bundled Components
+| Component | Version | Role |
+| :--- | :--- | :--- |
+| yt-dlp | 2026.11.23 | Extraction engine for 1,500+ sites (auto-updates in background) |
+| aria2c | 1.37.0 | 16-connection multi-threaded download accelerator |
+| FFmpeg & FFprobe | 2026-09-03 | Lossless stream-copy muxing (`-c copy`) and audio conversion |
+| QuickJS (`qjs.exe`) | v0.18.0 | Sandboxed local JavaScript runtime for YouTube challenge solving |
+| Microsoft Edge WebView2 | Evergreen | Native desktop UI renderer with automatic software-render fallback on no-GPU PCs |
+| Savitar Video Grabber | MV3 v1.4.0 | Chrome / Edge / Brave extension bundled in `{app}\Savitar-Extension` |
+
+## Installation Methods
+1. **Standalone Windows Installer**: Download and run `Savitar-Setup-v1.1.0.exe` (100% offline, supports `/VERYSILENT /CURRENTUSER`).
+2. **Scoop Package Manager**:
+   ```powershell
+   scoop bucket add savitar https://github.com/kamstackbuild/scoop-savitar
+   scoop install savitar
+   ```
+3. **Browser Extension**: Inside Savitar Desktop -> Extension tab -> click Chrome/Edge/Brave button (copies clean `{app}\Savitar-Extension` path automatically) or drag the highlighted folder onto `chrome://extensions` with Developer Mode enabled.
+
+## Security & Privacy
+- Localhost-only FastAPI server with strict `Host` and `Origin` validation (blocks untrusted cross-site origins with HTTP 403).
+- Private Network Access (PNA) allowed only for verified browser extension / loopback origins.
+- SSRF protection on image proxy, path traversal protection on thumbnails, and zip-slip protection on binary auto-updates.
+- Zero analytics, zero crash reporting phoning home, zero bundled adware.

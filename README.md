@@ -13,7 +13,7 @@ A lightning-fast, open-source desktop media downloader built for power users, co
 
 <br/>
 
-[**⬇️ Download Savitar v1.1.0 for Windows (64-bit Installer)**](https://github.com/kamstackbuild/Savitar/releases/latest/download/Savitar-Setup-v1.1.0.exe)
+[**⬇️ Download Savitar v1.1.0 for Windows (64-bit Installer)**](https://github.com/kamstackbuild/Savitar/releases/latest/download/Savitar-Setup-v1.1.0.exe) · [**🌐 Official Website**](https://kamstackbuild.github.io/Savitar/) · [**💬 Discussions**](https://github.com/kamstackbuild/Savitar/discussions)
 
 <sub>394.9 MB · Windows 10/11 x64 · 100% Offline Installer · No internet needed during setup</sub>
 
@@ -239,6 +239,13 @@ B3A85625B6881047281FF7B79B3E6FA60FB4F5EF80AEF77F247B5A9FB91B346E
 1️⃣  Download → Savitar-Setup-v1.1.0.exe from GitHub Releases
 2️⃣  Install  → Double-click the installer (runs 100% offline)
 3️⃣  Launch   → Open Savitar from Desktop or Start Menu, paste a link
+```
+
+### 📦 Install via Scoop (Windows Package Manager)
+
+```powershell
+scoop bucket add savitar https://github.com/kamstackbuild/scoop-savitar
+scoop install savitar
 ```
 
 ### 🛡️ Verify Integrity
