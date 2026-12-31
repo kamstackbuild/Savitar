@@ -14,7 +14,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 DEFAULT_GITHUB_REPO = "kamstackbuild/Savitar"
 
 _UA = {"User-Agent": f"Savitar-App/{APP_VERSION}"}
@@ -90,14 +90,16 @@ async def check_app_update(repo: str = DEFAULT_GITHUB_REPO, current_ver: str = A
     html_url = data.get("html_url") or f"https://github.com/{clean_repo}/releases"
     published_at = data.get("published_at") or ""
 
-    # Look for Windows executable / installer asset
+    # Pick the installer; a release also carries zips such as the browser extension
     download_url = ""
-    assets = data.get("assets", [])
-    for asset in assets:
-        name = asset.get("name", "").lower()
-        asset_url = asset.get("browser_download_url", "")
-        if name.endswith(".exe") or name.endswith(".msi") or name.endswith(".zip"):
-            download_url = asset_url
+    assets = [(a.get("name", "").lower(), a.get("browser_download_url", "")) for a in data.get("assets", [])]
+    for wanted in (
+        lambda n: "setup" in n and n.endswith(".exe"),
+        lambda n: n.endswith((".exe", ".msi")),
+        lambda n: "portable" in n and n.endswith(".zip"),
+    ):
+        download_url = next((url for name, url in assets if url and wanted(name)), "")
+        if download_url:
             break
 
     # Fallback to HTML release URL if no asset directly attached

@@ -3,7 +3,7 @@
 ; ═════════════════════════════════════════════════════════════
 
 #define MyAppName "Savitar"
-#define MyAppVersion "1.1.0"
+#define MyAppVersion "1.1.1"
 #define MyAppPublisher "KamStackBuilds"
 #define MyAppURL "https://github.com/kamstackbuild"
 #define MyAppExeName "Savitar.exe"
@@ -92,11 +92,19 @@ Filename: "{tmp}\MicrosoftEdgeWebView2RuntimeInstallerX64.exe"; Parameters: "/si
 ; Step 3: Launch Savitar post-install under original (non-elevated) user token to avoid elevated WebView2 conflicts
 Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
+[InstallDelete]
+; An upgrade must not run on libraries left over from the previous version
+Type: filesandordirs; Name: "{app}\_internal"
+
 [UninstallDelete]
 ; Complete application cleanup: preserve user settings/history/cookies/bin unless confirmed in CurUninstallStepChanged
 Type: filesandordirs; Name: "{userappdata}\Savitar"; Check: ShouldDeleteUserData
 Type: filesandordirs; Name: "{localappdata}\Savitar"; Check: ShouldDeleteUserData
-Type: filesandordirs; Name: "{app}"
+; Only Savitar's own folders: the user may have chosen a folder that holds other files
+Type: filesandordirs; Name: "{app}\_internal"
+Type: filesandordirs; Name: "{app}\bin"
+Type: filesandordirs; Name: "{app}\Savitar-Extension"
+Type: dirifempty; Name: "{app}"
 
 [Code]
 // ─────────────────────────────────────────────────────────────
@@ -291,13 +299,12 @@ end;
 // ─────────────────────────────────────────────────────────────
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  AppDataFolder, LocalAppDataFolder, AppFolder: String;
+  AppDataFolder, LocalAppDataFolder: String;
 begin
   if CurUninstallStep = usPostUninstall then
   begin
     AppDataFolder := ExpandConstant('{userappdata}\Savitar');
     LocalAppDataFolder := ExpandConstant('{localappdata}\Savitar');
-    AppFolder := ExpandConstant('{app}');
 
     // Cleanly wash user data (settings, history, cookies, downloaded tools) only if confirmed (never touches personal Downloads)
     if ConfirmDeleteUserDataOnUninstall() then
@@ -313,10 +320,6 @@ begin
       if DirExists(LocalAppDataFolder + '\EBWebView') then
         DelTree(LocalAppDataFolder + '\EBWebView', True, True, True);
     end;
-
-    // Wash any leftover files in the application install directory
-    if DirExists(AppFolder) then
-      DelTree(AppFolder, True, True, True);
 
     // Clean up autostart Run registry key if registered
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Savitar');

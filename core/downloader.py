@@ -22,6 +22,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import sys
 import time
 import uuid
@@ -71,26 +72,61 @@ def download_temp_root(create: bool = False) -> str:
     return root
 
 
-def download_temp_dir(task_id: str = "", create: bool = True) -> str:
-    """Return active temp/merging directory inside user cache temp_downloads."""
-    root = download_temp_root(create=create)
-    target = os.path.join(root, _safe_temp_task_id(task_id)) if task_id else root
+def _on_other_drive(output_dir: str) -> bool:
+    """True when downloads are saved on another drive than the app's own data."""
+    def drive(path: str) -> str:
+        return os.path.splitdrive(os.path.abspath(path))[0].lower()
+    return bool(output_dir) and drive(output_dir) != drive(_effective_data_dir())
+
+
+def _task_temp_dirs(task_id: str, output_dir: str = "") -> list[str]:
+    """Every folder that can hold the unfinished files of a task."""
+    name = _safe_temp_task_id(task_id)
+    dirs = [os.path.join(download_temp_root(), name)]
+    if output_dir:
+        dirs.append(os.path.join(output_dir, ".savitar_temp", name))
+    return dirs
+
+
+def download_temp_dir(task_id: str = "", create: bool = True, output_dir: str = "") -> str:
+    """Folder for the unfinished files of a task, on the drive the download is saved to.
+
+    That is the app's own temp_downloads, or an invisible folder inside ``output_dir``
+    when that is on another drive: a full system drive must not stop a download to D:.
+    """
+    if not task_id:
+        return download_temp_root(create=create)
+    target, *near = _task_temp_dirs(task_id, output_dir)
+    # Parts an earlier version saved in temp_downloads are continued there
+    if near and _on_other_drive(output_dir) and not (os.path.isdir(target) and os.listdir(target)):
+        if not create:
+            return near[0]
+        try:
+            _ensure_hidden_temp_dir(output_dir)
+            os.makedirs(near[0], exist_ok=True)
+            return near[0]
+        except OSError as exc:
+            logger.warning(f"Could not keep unfinished files in {output_dir}: {exc}")
     if create:
         os.makedirs(target, exist_ok=True)
     return target
 
 
 def _ensure_hidden_temp_dir(output_dir: str) -> str:
-    """Compatibility helper returning output-scoped .savitar_temp when needed."""
+    """Create the .savitar_temp folder of a download folder, invisible in Explorer.
+
+    Hidden alone is not enough: "Show hidden files" would list it. Hidden and System
+    together are left out there too.
+    """
     temp_dir = os.path.join(output_dir, ".savitar_temp")
     os.makedirs(temp_dir, exist_ok=True)
     if sys.platform == "win32":
         try:
             import ctypes
-            FILE_ATTRIBUTE_HIDDEN = 0x02
+            HIDDEN_AND_SYSTEM = 0x02 | 0x04
             attrs = ctypes.windll.kernel32.GetFileAttributesW(str(temp_dir))
-            if attrs != -1 and not (attrs & FILE_ATTRIBUTE_HIDDEN):
-                ctypes.windll.kernel32.SetFileAttributesW(str(temp_dir), attrs | FILE_ATTRIBUTE_HIDDEN)
+            if attrs != -1 and attrs & HIDDEN_AND_SYSTEM != HIDDEN_AND_SYSTEM:
+                ctypes.windll.kernel32.SetFileAttributesW(str(temp_dir), attrs | HIDDEN_AND_SYSTEM)
         except Exception:
             pass
     return temp_dir
@@ -110,10 +146,20 @@ def _cleanup_savitar_temp_if_empty(temp_or_output_dir: str) -> None:
         target = os.path.join(norm, ".savitar_temp")
     if os.path.isdir(target):
         try:
-            if not any(os.scandir(target)):
+            if not os.listdir(target):
                 os.rmdir(target)
         except OSError:
             pass
+
+
+def _remove_empty_temp_dirs(task: "DownloadTask") -> None:
+    """Leave no empty folders behind; saved parts stay."""
+    for folder in _task_temp_dirs(task.id, task.output_dir):
+        try:
+            os.rmdir(folder)
+        except OSError:
+            pass
+    _cleanup_savitar_temp_if_empty(task.output_dir)
 
 
 # aria2c connection tuning. 16 connections per server is the practical ceiling
@@ -249,10 +295,48 @@ def _clean_quality_tag(task: "DownloadTask") -> str:
     return ""
 
 
+def _safe_title(title: str, default: str) -> str:
+    """Title as a Windows file name: no illegal or control characters, no reserved device name."""
+    name = re.sub(r'[\\/*?:"<>|\x00-\x1f\x7f]', "", title or "").strip()[:120].rstrip(". ") or default
+    return f"_{name}" if re.fullmatch(r"(?i)con|prn|aux|nul|com\d|lpt\d", name) else name
+
+
+def _looks_like_site_logo(url: str) -> bool:
+    """True when a thumbnail URL looks like a generic website logo/favicon instead of a movie/video poster."""
+    if not url or not isinstance(url, str):
+        return True
+    low = url.strip().lower()
+    if low.startswith("/api/thumbnail/"):
+        return False
+    if any(k in low for k in (
+        "logo", "favicon", "apple-touch", "site-icon", "site_icon",
+        "brand", "avatar", "placeholder", "default-og", "og-default",
+        "og_default", "share-image", "social-share", "yt_1200",
+        "/icons/", "/icon.", "android-chrome", "mstile-",
+    )):
+        return True
+    path_only = low.split("?", 1)[0]
+    if path_only.endswith((".svg", ".ico")):
+        return True
+    return False
+
+
 def _is_manifest_url(url: str) -> bool:
     """True when URL points to an HLS or DASH manifest rather than a direct media file."""
     u = (url or "").lower()
     return ".m3u8" in u or ".mpd" in u or "manifest" in u
+
+
+def _is_twitter_url(url: str) -> bool:
+    """True for X/Twitter hosts only ("x.com" is also the tail of dropbox.com, vox.com…)."""
+    try:
+        host = (urlparse(url or "").hostname or "").lower()
+    except ValueError:
+        return False
+    return any(host == d or host.endswith("." + d) for d in ("x.com", "twitter.com", "twimg.com"))
+
+
+_MEDIA_FILE_EXTS = ("mp4", "webm", "mkv", "mov", "m4v", "avi", "flv", "ogv", "3gp", "mp3", "m4a", "aac", "flac", "ogg", "opus", "wav")
 
 
 
@@ -305,9 +389,17 @@ class DownloadTask:
     page_url: str = ""
     cdn_referer: str = ""
     subtitles: list[dict] = field(default_factory=list)
+    stream_type: str = ""
+    request_headers: dict[str, str] = field(default_factory=dict)
+    manifest_body: str = ""
+    variant_url: str = ""
 
     def to_dict(self) -> dict:
-        d = {k: v for k, v in self.__dict__.items() if not k.startswith("_")}
+        d = {
+            k: v
+            for k, v in self.__dict__.items()
+            if not k.startswith("_") and k not in ("request_headers", "manifest_body", "variant_url")
+        }
         d["progress"] = round(self.progress, 1)
         return d
 
@@ -369,6 +461,7 @@ class DownloadManager:
         self._queue: deque[tuple[DownloadTask, str, str, str, str]] = deque()
         self._running_task_ids: set[str] = set()
         self._processes: dict[str, list[asyncio.subprocess.Process]] = {}
+        self._runners: dict[str, asyncio.Task] = {}  # the coroutine working on each task
         self._lock: asyncio.Lock = asyncio.Lock()
         self._sequential_batches: set[str] = set()  # batch_ids that download 1-by-1
         # Next copy number per "{folder}|{title prefix}", so downloading the
@@ -412,30 +505,37 @@ class DownloadManager:
         """Clean up incomplete temporary download files (.part, .ytdl, etc.) older than 48 hours."""
         try:
             candidate_dirs: set[str] = set()
-            temp_root = download_temp_root(create=False)
-            if temp_root and os.path.isdir(temp_root):
-                candidate_dirs.add(temp_root)
-                try:
-                    for entry in os.scandir(temp_root):
-                        if entry.is_dir():
-                            candidate_dirs.add(entry.path)
-                except OSError:
-                    pass
+            temp_roots = {os.path.normpath(download_temp_root(create=False))}
             for t in self._tasks.values():
                 if t.output_dir:
                     candidate_dirs.add(t.output_dir)
-                    st_dir = os.path.join(t.output_dir, ".savitar_temp")
-                    if os.path.isdir(st_dir):
-                        candidate_dirs.add(st_dir)
+                    temp_roots.add(os.path.join(os.path.normpath(t.output_dir), ".savitar_temp"))
+                    temp_roots.add(os.path.join(os.path.dirname(os.path.normpath(t.output_dir)), "Converted", ".savitar_temp"))
+            for temp_root in temp_roots:
+                try:
+                    candidate_dirs.update(e.path for e in os.scandir(temp_root) if e.is_dir())
+                    candidate_dirs.add(temp_root)
+                except OSError:
+                    pass
 
             now = time.time()
             cutoff = now - (48 * 3600)  # 48 hours
             active_paths = {t.file_path for t in self._tasks.values() if t.status in ACTIVE_STATUSES and t.file_path}
-            active_ids = {_safe_temp_task_id(t.id) for t in self._tasks.values() if t.status in ACTIVE_STATUSES}
-            for temp_dir in candidate_dirs:
+            # A paused download keeps its saved part however long the user leaves it
+            active_ids = {
+                _safe_temp_task_id(t.id) for t in self._tasks.values()
+                if t.status in ACTIVE_STATUSES or t.status == "paused"
+            }
+            for temp_dir in sorted(candidate_dirs, key=len, reverse=True):  # task folders before the folder they are in
                 if not temp_dir or not os.path.isdir(temp_dir):
                     continue
                 norm_temp = os.path.normpath(temp_dir)
+                if os.path.dirname(norm_temp) in temp_roots:
+                    if os.path.basename(norm_temp) not in active_ids:
+                        files = [os.path.join(root, f) for root, _dirs, names in os.walk(norm_temp) for f in names]
+                        if max(map(os.path.getmtime, files or [norm_temp])) < cutoff:
+                            shutil.rmtree(norm_temp, ignore_errors=True)
+                    continue
                 base_temp = os.path.basename(norm_temp)
                 is_legacy_hidden = base_temp == ".savitar_temp"
                 in_temp_store = is_legacy_hidden or ("temp_downloads" in norm_temp.lower())
@@ -447,7 +547,7 @@ class DownloadManager:
                     name = entry.name.lower()
                     is_temp = any(name.endswith(ext) for ext in (".part", ".ytdl", ".temp", ".aria2", ".meta.json", ".savitar_moving"))
                     if in_temp_store and not is_temp:
-                        is_temp = bool(re.search(r"\.(?:f\d+(?:\.[^.]+)?|vtt|srt|ass|lrc|ttml|sbv)$", name))
+                        is_temp = bool(re.search(r"\.(?:f\d+(?:\.[^.]+)?|vtt|srt|ass|lrc|ttml|sbv|part-frag\d+)$", name))
                     if is_temp:
                         full_path = entry.path
                         if any(act in full_path for act in active_paths if act):
@@ -525,6 +625,8 @@ class DownloadManager:
             save_list = []
             for t in list(self._tasks.values()):
                 d = t.to_dict()
+                if t.variant_url:
+                    d["variant_url"] = t.variant_url  # so a resume after a restart keeps the chosen quality
                 save_list.append(d)
             if len(save_list) > 500:
                 save_list = save_list[-500:]
@@ -546,9 +648,9 @@ class DownloadManager:
 
     @staticmethod
     def _title_prefix(title: str) -> str:
-        """Approximate yt-dlp's sanitized title for on-disk matching."""
-        cleaned = re.sub(r'[\\/*?:"<>|]', "", title or "").strip().lower()
-        return re.sub(r"\s+", " ", cleaned)[:120]
+        """Words of a title only: yt-dlp and Savitar replace punctuation differently."""
+        low = (title or "").lower()
+        return (re.sub(r"[\W_]+", " ", low).strip() or low.strip())[:120]
 
     def _next_copy_index(self, target_dir: str, title: str) -> int:
         """Return 0 for the first download of this title in ``target_dir``,
@@ -562,15 +664,23 @@ class DownloadManager:
             return 0
         key = f"{os.path.normcase(target_dir)}|{prefix}"
         if key not in self._copy_counters:
-            count = 0
+            # Highest number in use + 1. Counting files instead would hand out a number
+            # that still exists after the user deletes an earlier copy.
+            count = max(
+                (t.copy_index + 1 for t in self._tasks.values()
+                 if t.status != "completed" and os.path.normcase(t.output_dir) == os.path.normcase(target_dir)
+                 and self._title_prefix(t.title) == prefix),
+                default=0,
+            )
             try:
-                if os.path.isdir(target_dir):
-                    for name in os.listdir(target_dir):
-                        stem = os.path.splitext(name)[0].strip().lower()
-                        if stem.startswith(prefix):
-                            count += 1
+                for name in os.listdir(target_dir) if os.path.isdir(target_dir) else ():
+                    stem = os.path.splitext(name)[0].strip()
+                    words = self._title_prefix(stem)
+                    if words == prefix or words.startswith(prefix if len(prefix) >= 120 else prefix + " "):
+                        number = re.search(r"\((\d{1,3})\)$", stem)
+                        count = max(count, int(number.group(1)) + 1 if number else 1)
             except OSError:
-                count = 0
+                pass
             self._copy_counters[key] = count
         self._copy_counters[key] += 1
         return self._copy_counters[key] - 1
@@ -586,9 +696,76 @@ class DownloadManager:
                 return
             prefix = self._title_prefix(task.title)
             key = f"{os.path.normcase(task.output_dir)}|{prefix}"
-            if key in self._copy_counters and self._copy_counters[key] > 0:
+            # Only the newest number can be taken back; a later copy may still be using the rest
+            if self._copy_counters.get(key) == task.copy_index + 1:
                 self._copy_counters[key] -= 1
             task.copy_index = 0
+
+    def _unique_path(self, task: DownloadTask, output_dir: str, stem: str, ext: str) -> str:
+        """A path in ``output_dir`` that no file on disk and no other unfinished task uses."""
+        taken = {
+            os.path.normcase(t.file_path) for t in self._tasks.values()
+            if t.id != task.id and t.file_path and t.status not in ("completed", "failed", "cancelled")
+        }
+        number = task.copy_index
+        while True:
+            path = os.path.join(output_dir, f"{stem} ({number}).{ext}" if number else f"{stem}.{ext}")
+            if not os.path.exists(path) and os.path.normcase(path) not in taken:
+                return path
+            number += 1
+
+    async def _wait_stopped(self, *task_ids: str) -> None:
+        """Wait until earlier runs of these tasks have let go of their files.
+
+        A paused or cancelled run only notices at its next chunk. Starting a new
+        run before that would put two writers on the same partial file.
+        """
+        runners = {
+            r for tid in task_ids
+            if (r := self._runners.get(tid)) and not r.done() and r is not asyncio.current_task()
+        }
+        if runners:
+            _done, busy = await asyncio.wait(runners, timeout=10)
+            for runner in busy:
+                runner.cancel()
+            if busy:
+                await asyncio.wait(busy, timeout=5)
+
+    async def _discard_unfinished(self, task: DownloadTask) -> None:
+        """Delete what a cancelled download left on disk; a finished file stays."""
+        for _ in range(20):
+            if task.status != "cancelled":
+                return  # already started again
+            await asyncio.to_thread(self._cleanup_partial, task.file_path, task.id, task.output_dir)
+            if not any(map(os.path.isdir, _task_temp_dirs(task.id, task.output_dir))):
+                break
+            await asyncio.sleep(0.25)  # a stopped helper program can hold its file a moment longer
+        if not os.path.isfile(task.file_path or ""):
+            task.file_path = ""
+            task.progress = 0.0
+            task.downloaded_bytes = 0
+
+    @staticmethod
+    def _run_params_for(task: DownloadTask) -> tuple[str, str, str, str]:
+        """Arguments of the task's run, rebuilt from saved data after an app restart."""
+        params = getattr(task, "_run_params", None)
+        if params:
+            return params
+        from core.settings import AppSettings
+        settings = AppSettings.load()
+        return (
+            task.output_dir or os.path.join(os.path.expanduser("~"), "Downloads"),
+            settings.cookies_browser or "",
+            settings.cookies_file or "",
+            task.cdn_referer or cdn_referer_for_host(task.video_url),
+        )
+
+    def stop_all_processes(self) -> None:
+        """End the helper programs of running downloads; called when the app exits."""
+        for procs in list(self._processes.values()):
+            for proc in list(procs):
+                if getattr(proc, "returncode", None) is None:
+                    _safe_kill_process(proc)
 
     # ── Public API ────────────────────────────────────────────────
 
@@ -618,6 +795,10 @@ class DownloadManager:
         cdn_referer: str = "",
         page_url: str = "",
         subtitles: list[dict] | None = None,
+        request_headers: dict[str, str] | None = None,
+        stream_type: str = "",
+        manifest_body: str = "",
+        variant_url: str = "",
         **kwargs,
     ) -> str:
         task_id = str(uuid.uuid4())
@@ -636,8 +817,11 @@ class DownloadManager:
             direct_url = ""
 
         # Determine origin webpage URL vs stream URL
-        is_stream_url = _is_manifest_url(direct_url) or any(ext in (direct_url or "").lower() for ext in (".m3u8", ".mpd", ".mp4", ".webm", ".m4v"))
-        is_page_url = not _is_manifest_url(video_url) and not any(ext in (video_url or "").lower() for ext in (".m3u8", ".mpd", ".mp4", ".webm", ".m4v"))
+        is_explicit_hls = (stream_type or "").lower() in ("hls", "m3u8") or (
+            bool(manifest_body) and "#EXTM3U" in manifest_body
+        )
+        is_stream_url = is_explicit_hls or _is_manifest_url(direct_url) or any(ext in (direct_url or "").lower() for ext in (".m3u8", ".mpd", ".mp4", ".webm", ".m4v"))
+        is_page_url = not is_explicit_hls and not _is_manifest_url(video_url) and not any(ext in (video_url or "").lower() for ext in (".m3u8", ".mpd", ".mp4", ".webm", ".m4v"))
         effective_page_url = page_url or (video_url if is_page_url else "")
 
         # If direct_url is an actual HTTP/HTTPS media stream (.m3u8, .mpd, .mp4) and video_url is a webpage,
@@ -648,8 +832,18 @@ class DownloadManager:
                     cdn_referer = cdn_referer_for_host(video_url) or video_url
                 video_url = direct_url
 
-        is_photo = (media_kind == "image") or (format_id and "photo" in format_id.lower()) or (format_label and any(k in format_label.lower() for k in ("photo", "image", "jpg", "png", "webp", "uhd"))) or any(video_url.lower().endswith(e) for e in (".jpg", ".jpeg", ".png", ".webp", ".avif", ".gif")) or any(direct_url.lower().endswith(e) for e in (".jpg", ".jpeg", ".png", ".webp", ".avif", ".gif"))
-        is_direct_media = any(ext in (direct_url or "").lower() for ext in (".mp4", ".webm", ".m4v", ".mkv", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".wav")) or ("tikwm.com" in (direct_url or "").lower()) or ("twimg.com" in (direct_url or "").lower())
+        is_photo = (
+            not is_explicit_hls
+            and (stream_type or "").lower() not in ("hls", "dash", "video", "direct")
+            and (
+                (media_kind == "image")
+                or (format_id and "photo" in format_id.lower())
+                or (format_label and any(k in format_label.lower() for k in ("photo", "image", "jpg", "png", "webp", "uhd")))
+                or any(video_url.lower().endswith(e) for e in (".jpg", ".jpeg", ".png", ".webp", ".avif", ".gif"))
+                or any(direct_url.lower().endswith(e) for e in (".jpg", ".jpeg", ".png", ".webp", ".avif", ".gif"))
+            )
+        )
+        is_direct_media = any(ext in (direct_url or "").lower() for ext in (".mp4", ".webm", ".m4v", ".mkv", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".wav")) or ("tikwm.com" in (direct_url or "").lower()) or ("twimg.com" in (direct_url or "").lower()) or ((stream_type or "").lower() == "direct" and bool(direct_url))
         effective_direct = direct_url if (is_photo or _is_manifest_url(direct_url) or (is_direct_media and has_audio and not needs_merge)) else ""
         engine = "direct" if is_photo else ("aria2c" if aria2c_path() else "ytdlp")
 
@@ -719,6 +913,10 @@ class DownloadManager:
             page_url=effective_page_url,
             cdn_referer=cdn_referer,
             subtitles=subtitles or [],
+            stream_type=(stream_type or "").lower().strip(),
+            request_headers=dict(request_headers) if isinstance(request_headers, dict) else {},
+            manifest_body=manifest_body or "",
+            variant_url=variant_url or "",
         )
         task._run_params = (target_dir, cookies_browser, cookies_file, cdn_referer)
         self._tasks[task_id] = task
@@ -831,7 +1029,7 @@ class DownloadManager:
                 task.status = "preparing"
                 task.queue_position = 0
                 self._running_task_ids.add(task.id)
-                asyncio.create_task(
+                self._runners[task.id] = asyncio.create_task(
                     self._run_task_wrapper(task, entry[1], entry[2], entry[3], entry[4])
                 )
 
@@ -869,6 +1067,25 @@ class DownloadManager:
                 return False
             await asyncio.sleep(0.25)
 
+    async def _run_until_cancelled(self, task: DownloadTask, *args) -> None:
+        """Run the download, and end it soon after Cancel.
+
+        On its own a run only notices Cancel when its server sends the next bytes, which
+        can take half a minute, and until then its files cannot be deleted.
+        """
+        run = asyncio.ensure_future(self._run(task, *args))
+        try:
+            while not (await asyncio.wait({run}, timeout=0.25))[0]:
+                if task.status == "cancelled":
+                    await asyncio.wait({run}, timeout=1.5)
+                    break
+        finally:
+            if not run.done():
+                run.cancel()
+                await asyncio.gather(run, return_exceptions=True)
+        if not run.cancelled():
+            run.result()
+
     async def _run_task_wrapper(
         self,
         task: DownloadTask,
@@ -897,7 +1114,7 @@ class DownloadManager:
                     holds_slot = True
                 task.status = "preparing"
                 self._save_history()
-                await self._run(task, output_dir, cookies_browser, cookies_file, cdn_referer)
+                await self._run_until_cancelled(task, output_dir, cookies_browser, cookies_file, cdn_referer)
 
                 if task.status != "failed" or attempt >= MAX_TASK_RETRIES:
                     break                          # success, cancelled, or out of attempts
@@ -920,13 +1137,23 @@ class DownloadManager:
                 holds_slot = False
                 asyncio.create_task(self._pump_queue())
 
-                await asyncio.sleep(delay)
+                for _ in range(delay * 4):
+                    if task.status != "retrying":
+                        break
+                    await asyncio.sleep(0.25)
                 if task.status != "retrying":
                     break                          # cancelled/paused/removed mid-wait
         finally:
             self._running_task_ids.discard(task.id)
             if task.status == "retrying":           # never leave this on screen
                 task.status = "failed"
+            if task.status == "cancelled" or (task.id not in self._tasks and task.status != "completed"):
+                # Cancelled or removed while running: its files were still open back then
+                await self._discard_unfinished(task)
+            elif task.status == "failed":
+                _remove_empty_temp_dirs(task)
+            if self._runners.get(task.id) is asyncio.current_task():
+                self._runners.pop(task.id, None)
             self._save_history()
             if task.status == "completed" and self.on_task_completed:
                 try:
@@ -973,21 +1200,13 @@ class DownloadManager:
         return any(phrase in low for phrase in retryable_phrases)
 
     @staticmethod
-    def _cleanup_partial(file_path: str, task_id: str = "") -> None:
+    def _cleanup_partial(file_path: str, task_id: str = "", output_dir: str = "") -> None:
         """Remove incomplete temporary download files (.part, .ytdl, .vtt, .fXXX, etc.) so retries/cancels stay clean."""
         if task_id:
-            t_task_dir = download_temp_dir(task_id, create=False)
-            if os.path.isdir(t_task_dir):
-                try:
-                    for entry in os.scandir(t_task_dir):
-                        if entry.is_file():
-                            try:
-                                os.remove(entry.path)
-                            except OSError:
-                                pass
-                except OSError:
-                    pass
-                _cleanup_savitar_temp_if_empty(t_task_dir)
+            for folder in _task_temp_dirs(task_id, output_dir):
+                shutil.rmtree(folder, ignore_errors=True)
+            if output_dir:
+                _cleanup_savitar_temp_if_empty(output_dir)
 
         if not file_path:
             return
@@ -1126,9 +1345,12 @@ class DownloadManager:
         for proc in self._processes.get(download_id, []):
             _safe_kill_process(proc)
         self._processes.pop(download_id, None)
-        # Partial files (.part, .aria2, .part.meta.json) are kept on disk
-        # so clicking "Retry" resumes without losing progress.
-        self._release_copy_index(task)
+        # Only Pause keeps the unfinished files. A run that is still busy deletes them
+        # itself once it has let go of them. The copy number is kept: a retry must not
+        # land on the file of an earlier download.
+        runner = self._runners.get(download_id)
+        if runner is None or runner.done():
+            await self._discard_unfinished(task)
         self._save_history()
         asyncio.create_task(self._pump_queue())
         return True
@@ -1157,39 +1379,30 @@ class DownloadManager:
         task = self._tasks.get(download_id)
         if not task or task.status != "paused":
             return False
+        await self._wait_stopped(download_id)
+        if task.status != "paused" or download_id not in self._tasks:
+            return False
         task.status = "pending"
         task.error = ""
-        params = getattr(task, "_run_params", None)
-        if params:
-            self._queue.append((task, *params))
-        else:
-            # Restored from history after a restart, so the original run
-            # parameters are gone. task.output_dir is persisted, so use it
-            # rather than dropping the file into a different folder.
-            output_dir = task.output_dir or os.path.join(os.path.expanduser("~"), "Downloads")
-            cdn_referer = cdn_referer_for_host(task.video_url)
-            self._queue.append((task, output_dir, "", "", cdn_referer))
+        self._queue.append((task, *self._run_params_for(task)))
         self._update_queue_positions()
         self._save_history()
         asyncio.create_task(self._pump_queue())
         return True
 
     async def retry_download(self, download_id: str) -> bool:
-        """Retry a failed or cancelled download, resuming from existing partial bytes."""
+        """Retry a failed or cancelled download, from its saved part if there still is one."""
         task = self._tasks.get(download_id)
         if not task or task.status not in ("failed", "cancelled"):
+            return False
+        await self._wait_stopped(download_id)
+        if task.status not in ("failed", "cancelled") or download_id not in self._tasks:
             return False
         task.status = "pending"
         task.error = ""
         task.speed_bps = 0.0
         task.eta_seconds = 0
-        params = getattr(task, "_run_params", None)
-        if params:
-            self._queue.append((task, *params))
-        else:
-            output_dir = task.output_dir or os.path.join(os.path.expanduser("~"), "Downloads")
-            cdn_referer = cdn_referer_for_host(task.video_url)
-            self._queue.append((task, output_dir, "", "", cdn_referer))
+        self._queue.append((task, *self._run_params_for(task)))
         self._update_queue_positions()
         self._save_history()
         asyncio.create_task(self._pump_queue())
@@ -1225,18 +1438,15 @@ class DownloadManager:
             t for t in self._tasks.values()
             if t.status == "paused"
         ]
+        await self._wait_stopped(*(t.id for t in paused_tasks))
         for task in paused_tasks:
+            if task.status != "paused" or task.id not in self._tasks:
+                continue
             task.status = "pending"
             task.error = ""
             task.speed_bps = 0.0
             task.eta_seconds = 0
-            params = getattr(task, "_run_params", None)
-            if params:
-                self._queue.append((task, *params))
-            else:
-                output_dir = task.output_dir or os.path.join(os.path.expanduser("~"), "Downloads")
-                cdn_referer = cdn_referer_for_host(task.video_url)
-                self._queue.append((task, output_dir, "", "", cdn_referer))
+            self._queue.append((task, *self._run_params_for(task)))
             resumed_count += 1
 
         self._update_queue_positions()
@@ -1261,7 +1471,7 @@ class DownloadManager:
             _safe_kill_process(proc)
         self._processes.pop(download_id, None)
         if not is_completed:
-            self._cleanup_partial(task.file_path, task_id=task.id)
+            self._cleanup_partial(task.file_path, task.id, task.output_dir)
         self._release_copy_index(task)
         self._tasks.pop(download_id, None)
         self._save_history()
@@ -1281,7 +1491,7 @@ class DownloadManager:
         for tid in done:
             t = self._tasks.get(tid)
             if t and t.status in ("failed", "cancelled"):
-                self._cleanup_partial(t.file_path, task_id=t.id)
+                self._cleanup_partial(t.file_path, t.id, t.output_dir)
             self._tasks.pop(tid, None)
         self._save_history()
         return len(done)
@@ -1322,7 +1532,7 @@ class DownloadManager:
             for proc in self._processes.get(tid, []):
                 _safe_kill_process(proc)
             self._processes.pop(tid, None)
-            self._cleanup_partial(task.file_path, task_id=task.id)
+            self._cleanup_partial(task.file_path, task.id, task.output_dir)
             if task.output_dir:
                 purge_dirs.add(task.output_dir)
                 st_dir = os.path.join(task.output_dir, ".savitar_temp")
@@ -1337,7 +1547,7 @@ class DownloadManager:
         }
         active_ids = {
             _safe_temp_task_id(t.id) for t in self._tasks.values()
-            if t.status in ACTIVE_STATUSES
+            if t.status in ACTIVE_STATUSES or t.status == "pending"
         }
         for d in purge_dirs:
             if not d or not os.path.isdir(d):
@@ -1412,10 +1622,15 @@ class DownloadManager:
         if platform and platform.extractor_args:
             argv += ["--extractor-args", platform.extractor_args]
 
-        # Standard Browser User-Agent to prevent Facebook / Instagram anti-bot & "Cannot parse data" blocks.
-        # Do not override User-Agent for YouTube because YouTube's Innertube API validates client-specific UAs (e.g. Android/VisionOS).
+        # Standard Browser User-Agent (prefer real captured browser UA when present).
+        # Do not override User-Agent for YouTube because YouTube's Innertube API validates client-specific UAs.
+        from .stream_engine import sanitize_request_headers
+        safe_req_headers = sanitize_request_headers(
+            getattr(task, "request_headers", None),
+            fallback_referer=cdn_referer or cdn_referer_for_host(task.video_url),
+        )
         if not (platform and platform.id == "youtube"):
-            ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            ua = safe_req_headers.get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
             argv += ["--user-agent", ua]
 
         # Repeat downloads of the same video get " (1)", " (2)", … appended
@@ -1425,15 +1640,22 @@ class DownloadManager:
         quality_badge = _clean_quality_tag(task)
         quality_suffix = f" [{quality_badge}]" if quality_badge else ""
         copy_suffix = f" ({task.copy_index})" if task.copy_index > 0 else ""
+        # A stream found by the browser extension has no page metadata for yt-dlp to read,
+        # so its %(title)s would be the address's file name ("clip", "master").
+        title_tpl = "%(title).180B"
+        if (task.stream_type or "").lower() in ("direct", "hls", "dash"):
+            own_title = _safe_title(task.title, "")
+            if own_title:
+                title_tpl = own_title.replace("%", "%%")
         if task.index > 0:
             # Dynamic padding: 2 digits for ≤99, 3 for ≤999, 4 for ≤9999
             batch_total = sum(1 for t in self._tasks.values() if t.batch_id and t.batch_id == task.batch_id)
             pad = max(2, len(str(max(task.index, batch_total))))
-            filename_tpl = f"{task.index:0{pad}d} - %(title).180B{quality_suffix}{copy_suffix}.%(ext)s"
+            filename_tpl = f"{task.index:0{pad}d} - {title_tpl}{quality_suffix}{copy_suffix}.%(ext)s"
         else:
-            filename_tpl = f"%(title).180B{quality_suffix}{copy_suffix}.%(ext)s"
+            filename_tpl = f"{title_tpl}{quality_suffix}{copy_suffix}.%(ext)s"
 
-        temp_dir = download_temp_dir(task.id)
+        temp_dir = download_temp_dir(task.id, output_dir=task.output_dir)
 
         argv += [
             "--paths", f"home:{output_dir}",
@@ -1515,15 +1737,23 @@ class DownloadManager:
         if cookies_file and os.path.isfile(cookies_file):
             argv += ["--cookies", cookies_file]
         
-        referer = cdn_referer or cdn_referer_for_host(task.video_url)
+        referer = safe_req_headers.get("Referer") or cdn_referer or cdn_referer_for_host(task.video_url)
         if referer:
             argv += ["--referer", referer]
+        explicit_origin = safe_req_headers.get("Origin", "")
+        if explicit_origin:
+            argv += ["--add-header", f"Origin: {explicit_origin}"]
+        elif referer:
             try:
                 p_ref = urlparse(referer)
                 if p_ref.scheme and p_ref.netloc:
                     argv += ["--add-header", f"Origin: {p_ref.scheme}://{p_ref.netloc}"]
             except Exception:
                 pass
+        for extra_hdr in ("Cookie", "Authorization", "Accept-Language"):
+            hval = safe_req_headers.get(extra_hdr)
+            if hval and not (platform and platform.id == "youtube"):
+                argv += ["--add-header", f"{extra_hdr}: {hval}"]
 
         # Clean YouTube single-video URL if it's not a batch/playlist download
         target_url = task.video_url
@@ -1604,9 +1834,18 @@ class DownloadManager:
                 any(ext in (task.direct_url or "").lower() for ext in (".mp4", ".webm", ".m4v", ".mkv", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".wav"))
                 or (task.direct_url and "tikwm.com" in task.direct_url.lower())
                 or (task.direct_url and "twimg.com" in task.direct_url.lower())
+                or (task.direct_url and (getattr(task, "stream_type", "") or "") == "direct")
+            )
+            # "Audio only" on a video file has to be converted, not saved byte-for-byte
+            # under an .mp3 name.
+            wants_conversion = (
+                selector.startswith("mp3:")
+                and selector != "mp3:direct_stream"
+                and not urlparse(task.direct_url or "").path.lower().endswith(".mp3")
             )
             if (
                 task.direct_url
+                and not wants_conversion
                 and not _is_manifest_url(task.direct_url)
                 and (is_photo or (is_direct_media and (is_direct_only or (task.has_audio and not task.needs_merge))))
             ):
@@ -1629,10 +1868,37 @@ class DownloadManager:
                     "facebook", "fb.watch", "fb.com",
                     "instagram",
                     "tiktok",
-                    "twitter", "x.com",
+                    "twitter",
                     "reddit",
                 )
+            ) or _is_twitter_url(task.video_url)
+
+            # Universal Stream Engine (v1.2.0): fast 16-thread Chrome-TLS HLS engine
+            # for disguised/header-locked/AES-128/fake-PNG-padded streams.
+            tried_stream_engine = False
+            is_universal_hls = (
+                not is_photo
+                and not is_yt
+                and not is_strict_cdn
+                and (
+                    (getattr(task, "stream_type", "") or "").lower() in ("hls", "m3u8")
+                    or ("#EXTM3U" in (getattr(task, "manifest_body", "") or ""))
+                    or (_is_manifest_url(task.video_url) and ".mpd" not in url and bool(getattr(task, "request_headers", None)))
+                )
             )
+            if is_universal_hls:
+                tried_stream_engine = True
+                ok_se, fatal_se = await self._download_via_stream_engine(task, output_dir, cdn_referer=cdn_referer)
+                if ok_se or fatal_se or task.status in ("completed", "cancelled", "paused"):
+                    return
+                logger.info(f"UniversalStreamEngine fallback to yt-dlp for {task.video_url}: {task.error}")
+                task.error = ""
+                task.progress = 0.0
+                task.downloaded_bytes = 0
+                task.total_bytes = 0
+                task.speed_bps = 0.0
+                task.eta_seconds = 0
+                task.status = "downloading"
 
             aria2c = None if is_strict_cdn else aria2c_path()
             # Run YouTube primary pass unauthenticated first (~3.1s start vs 12s+ cookie sync);
@@ -1677,12 +1943,30 @@ class DownloadManager:
                 task.status == "failed"
                 and task.direct_url
                 and not _is_manifest_url(task.direct_url)
+                and not wants_conversion
                 and task.has_audio
                 and not task.needs_merge
             ):
                 logger.info(f"Primary download failed ({task.error}). Attempting direct media stream fallback: {task.direct_url}")
                 await self._download_direct(task, output_dir, cdn_referer=cdn_referer)
 
+
+            # If yt-dlp failed on an HLS stream and we haven't tried UniversalStreamEngine yet,
+            # try UniversalStreamEngine (handles Chrome TLS, fake-PNG TS padding & disguised extensions).
+            if (
+                task.status == "failed"
+                and not tried_stream_engine
+                and not is_photo
+                and not is_yt
+                and (_is_manifest_url(task.video_url) or (getattr(task, "stream_type", "") or "").lower() in ("hls", "m3u8"))
+                and ".mpd" not in url
+            ):
+                logger.info(f"yt-dlp failed on HLS ({task.error}). Falling back to UniversalStreamEngine.")
+                task.error = ""
+                task.status = "downloading"
+                ok_se, fatal_se = await self._download_via_stream_engine(task, output_dir, cdn_referer=cdn_referer)
+                if ok_se or fatal_se or task.status in ("completed", "cancelled", "paused"):
+                    return
 
             # A fatal error (private video, dead link, unsupported URL, no disk
             # space…) will fail identically on every remaining path, so report
@@ -1762,6 +2046,144 @@ class DownloadManager:
         finally:
             self._processes.pop(task.id, None)
 
+    async def _download_via_stream_engine(
+        self,
+        task: DownloadTask,
+        output_dir: str,
+        cdn_referer: str = "",
+    ) -> tuple[bool, bool]:
+        """Download HLS / disguised stream using UniversalStreamEngine (Chrome TLS + AES-128 + 0x47 strip).
+
+        Returns ``(succeeded, is_fatal)``.
+        """
+        from .stream_engine import (
+            DRMProtectedError,
+            LiveStreamError,
+            RestrictedContentError,
+            StreamCancelledError,
+            StreamEngineError,
+            UniversalStreamEngine,
+            UnsafeURLError,
+        )
+
+        ffmpeg = await ensure_ffmpeg(timeout=0)
+        if not ffmpeg:
+            task.status = "preparing"
+            ffmpeg = await ensure_ffmpeg(timeout=FFMPEG_WAIT_S)
+        if not ffmpeg:
+            task.status = "failed"
+            task.error = "FFmpeg is required to finalize HLS stream downloads."
+            return False, True
+
+        task.status = "downloading"
+        task.engine = "stream_engine"
+        task.error = ""
+
+        selector = task.format_id or ""
+        audio_only = selector.startswith("mp3:") or (
+            bool(task.format_label) and "mp3" in task.format_label.lower()
+        )
+        ext = "mp3" if audio_only else "mp4"
+
+        target_height = 0
+        for candidate_str in (task.quality or "", task.format_label or "", selector):
+            m = re.search(r"(\d{3,4})p\b|height<=(\d{3,4})", candidate_str, re.IGNORECASE)
+            if m:
+                target_height = int(m.group(1) or m.group(2))
+                break
+
+        safe_title = _safe_title(task.title, "video")
+        quality_badge = _clean_quality_tag(task)
+        quality_suffix = f" [{quality_badge}]" if quality_badge else ""
+        number = f"{task.index:02d} - " if task.index > 0 else ""
+        dest_path = self._unique_path(task, output_dir, f"{number}{safe_title}{quality_suffix}", ext)
+        temp_dir = download_temp_dir(task.id, output_dir=task.output_dir)
+
+        def _on_progress(downloaded: int, total: int, speed_bps: float, eta_s: float, pct: float, seg_done: int, seg_total: int) -> None:
+            task.downloaded_bytes = downloaded
+            if total > 0:
+                task.total_bytes = total
+            task.progress = min(99.5, float(pct))
+            task.speed_bps = float(speed_bps)
+            task.eta_seconds = max(0, int(eta_s))
+
+        def _is_cancelled() -> bool:
+            return task.status in ("cancelled", "paused")
+
+        # Clear obvious site-logo thumbnails up front so the user never sees a website logo;
+        # extract a real video frame live from an early segment (~1s into download)!
+        want_live_thumb = (
+            not audio_only
+            and getattr(task, "media_kind", "") != "image"
+            and (not task.thumbnail or _looks_like_site_logo(task.thumbnail))
+        )
+        if want_live_thumb and task.thumbnail and _looks_like_site_logo(task.thumbnail):
+            task.thumbnail = ""
+
+        def _on_first_segment(sample_bytes: bytes, is_fmp4: bool) -> None:
+            if not want_live_thumb or not sample_bytes:
+                return
+            try:
+                asyncio.create_task(self._generate_thumbnail_from_bytes(task, sample_bytes, is_fmp4=is_fmp4))
+            except Exception:
+                pass
+
+        engine = UniversalStreamEngine(concurrency=CONCURRENT_FRAGMENTS, rate_limiter=self.rate_limiter)
+        try:
+            res = await engine.download_hls(
+                url=task.video_url,
+                output_path=dest_path,
+                temp_dir=temp_dir,
+                request_headers=getattr(task, "request_headers", None),
+                fallback_referer=cdn_referer or getattr(task, "page_url", ""),
+                manifest_body=getattr(task, "manifest_body", ""),
+                target_height=target_height,
+                variant_url=getattr(task, "variant_url", ""),
+                audio_only=audio_only,
+                on_progress=_on_progress,
+                cancel_check=_is_cancelled,
+                on_first_segment=_on_first_segment,
+            )
+            file_sz = int(res.get("file_size", 0) or 0)
+            task.file_path = res.get("file_path", dest_path)
+            task.downloaded_bytes = file_sz or task.downloaded_bytes
+            task.total_bytes = file_sz or task.total_bytes
+            task.progress = 100.0
+            task.speed_bps = 0.0
+            task.eta_seconds = 0
+            task.status = "completed"
+            self._save_history()
+            if (not task.thumbnail or _looks_like_site_logo(task.thumbnail)) and getattr(task, "media_kind", "") != "image":
+                asyncio.create_task(self._generate_and_set_thumbnail(task))
+            if getattr(task, "subtitles", None):
+                asyncio.create_task(self._download_and_save_subtitles(task, cdn_referer=cdn_referer))
+            return True, False
+        except StreamCancelledError:
+            if task.status not in ("cancelled", "paused"):
+                task.status = "cancelled"
+            task.speed_bps = 0.0
+            task.eta_seconds = 0
+            self._save_history()
+            return False, True
+        except (DRMProtectedError, LiveStreamError, RestrictedContentError, UnsafeURLError) as exc:
+            task.status = "failed"
+            task.error = str(exc)
+            self._save_history()
+            return False, True
+        except StreamEngineError as exc:
+            task.status = "failed"
+            task.error = str(exc)
+            return False, False
+        except Exception as exc:
+            task.status = "failed"
+            task.error = str(exc)
+            return False, False
+        finally:
+            # Pause and cancel keep the finished segments, so Resume / Retry continues from there
+            if task.status not in ("paused", "cancelled"):
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                _cleanup_savitar_temp_if_empty(task.output_dir)
+
     async def _download_direct(
         self,
         task: DownloadTask,
@@ -1791,26 +2213,19 @@ class DownloadManager:
             ext = "mp3"
         elif task.format_id and "mp3" in task.format_id.lower():
             ext = "mp3"
+        else:
+            url_ext = os.path.splitext(urlparse(task.direct_url or "").path)[1].lower().lstrip(".")
+            for candidate in ((getattr(task, "format_ext", "") or "").lower().lstrip("."), url_ext):
+                if candidate in _MEDIA_FILE_EXTS:
+                    ext = candidate
+                    break
 
-        safe_title = re.sub(r'[\\/*?:"<>|]', "", task.title or "media").strip()[:120]
+        safe_title = _safe_title(task.title, "media")
         quality_badge = _clean_quality_tag(task)
         quality_suffix = f" [{quality_badge}]" if quality_badge else ""
         # Same naming rule as the yt-dlp path: repeat saves get " (1)", " (2)"…
-        copy_suffix = f" ({task.copy_index})" if task.copy_index > 0 else ""
-        if task.index > 0:
-            file_name = f"{task.index:02d} - {safe_title}{quality_suffix}{copy_suffix}.{ext}"
-        elif copy_suffix:
-            file_name = f"{safe_title}{quality_suffix}{copy_suffix}.{ext}"
-        else:
-            file_name = f"{safe_title}{quality_suffix}.{ext}"
-            dest_path = os.path.join(output_dir, file_name)
-            if os.path.exists(dest_path):
-                count = 1
-                while os.path.exists(os.path.join(output_dir, f"{safe_title}{quality_suffix} ({count}).{ext}")):
-                    count += 1
-                file_name = f"{safe_title}{quality_suffix} ({count}).{ext}"
-
-        dest_path = os.path.join(output_dir, file_name)
+        number = f"{task.index:02d} - " if task.index > 0 else ""
+        dest_path = self._unique_path(task, output_dir, f"{number}{safe_title}{quality_suffix}", ext)
         task.file_path = dest_path
 
         # Multi-strategy headers to bypass CDN hotlinking / 403 blocks across different CDNs
@@ -1819,7 +2234,7 @@ class DownloadManager:
         v_lower = (task.video_url or "").lower()
         if stream_is_tikwm:
             ref = "https://www.tikwm.com/"
-        elif "twimg.com" in d_lower or "twitter.com" in v_lower or "x.com" in v_lower:
+        elif _is_twitter_url(d_lower) or _is_twitter_url(v_lower):
             ref = "https://twitter.com/"
         elif "pinimg.com" in d_lower or "pinterest.com" in v_lower:
             ref = "https://www.pinterest.com/"
@@ -1840,23 +2255,38 @@ class DownloadManager:
         except Exception:
             pass
 
-        header_strategies = [
+        header_strategies = []
+        raw_req_headers = getattr(task, "request_headers", None)
+        if isinstance(raw_req_headers, dict) and raw_req_headers:
+            try:
+                from .stream_engine import sanitize_request_headers
+                captured_hdrs = sanitize_request_headers(raw_req_headers)
+                if captured_hdrs:
+                    if "User-Agent" not in captured_hdrs:
+                        captured_hdrs["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                    if "Accept" not in captured_hdrs:
+                        captured_hdrs["Accept"] = accept_hdr
+                    header_strategies.append(captured_hdrs)
+            except Exception:
+                pass
+
+        header_strategies.extend([
             # Strategy 1: Desktop Browser with Referer (most reliable across TikTok, TikWM, Instagram, Twitter CDN)
             {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
                 "Referer": ref,
                 "Accept": accept_hdr,
             },
             # Strategy 2: Stream Domain Origin (bypasses CDNs that reject external site referers)
             {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
                 "Referer": stream_origin or ref,
                 "Origin": stream_origin.rstrip("/") if stream_origin else "",
                 "Accept": accept_hdr,
             },
             # Strategy 3: Clean Desktop Browser without Referer
             {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
                 "Accept": accept_hdr,
             },
             # Strategy 4: Mobile App UA
@@ -1864,7 +2294,7 @@ class DownloadManager:
                 "User-Agent": "okhttp/3.14.9",
                 "Accept": "*/*",
             },
-        ]
+        ])
 
         async def _try_download(url: str) -> bool:
             for headers in header_strategies:
@@ -1888,7 +2318,7 @@ class DownloadManager:
                     on_progress=_progress_cb,
                     is_cancelled=lambda: task.status == "cancelled",
                     is_paused=lambda: task.status == "paused",
-                    temp_dir=download_temp_dir(task.id),
+                    temp_dir=download_temp_dir(task.id, output_dir=task.output_dir),
                 )
 
                 try:
@@ -2066,7 +2496,7 @@ class DownloadManager:
             except Exception:
                 pass
 
-        temp_dir = download_temp_dir(task.id)
+        temp_dir = download_temp_dir(task.id, output_dir=task.output_dir)
         env = dict(os.environ)
         app_bin = str((app_dir() / "bin").resolve())
         ffmpeg_dir_path = os.path.dirname(ffmpeg) if (ffmpeg and os.path.isfile(ffmpeg)) else (ffmpeg if (ffmpeg and os.path.isdir(ffmpeg)) else "")
@@ -2317,7 +2747,7 @@ class DownloadManager:
                               "started sending data; try again in a moment.")
             task.speed_bps = 0.0
             task.eta_seconds = 0
-            self._cleanup_partial(task.file_path, task_id=task.id)
+            self._cleanup_partial(task.file_path, task.id, task.output_dir)
             return
 
         if proc.returncode == 0:
@@ -2362,22 +2792,9 @@ class DownloadManager:
             if t.id != task.id and t.status in ACTIVE_STATUSES and t.file_path
         }
 
-        task_temp_dir = download_temp_dir(task.id, create=False) if task.id else ""
-        if task_temp_dir and os.path.isdir(task_temp_dir):
-            try:
-                for entry in os.scandir(task_temp_dir):
-                    if not entry.is_file():
-                        continue
-                    ent_abs = os.path.abspath(entry.path)
-                    if ent_abs == final_abs or ent_abs in other_active_files:
-                        continue
-                    try:
-                        os.remove(entry.path)
-                    except OSError:
-                        pass
-            except OSError:
-                pass
-            _cleanup_savitar_temp_if_empty(task_temp_dir)
+        for task_temp_dir in _task_temp_dirs(task.id, task.output_dir) if task.id else ():
+            if not final_abs.startswith(os.path.abspath(task_temp_dir) + os.sep):
+                shutil.rmtree(task_temp_dir, ignore_errors=True)
 
         legacy_temp_dir = os.path.join(output_dir, ".savitar_temp") if output_dir else ""
         temp_root = download_temp_root(create=False)
@@ -2472,6 +2889,48 @@ class DownloadManager:
             output_blocks.append(f"{block_idx}\n" + "\n".join(current_block))
 
         return "\n\n".join(output_blocks) + ("\n" if output_blocks else "")
+
+    async def _generate_thumbnail_from_bytes(self, task: DownloadTask, sample_bytes: bytes, is_fmp4: bool = False) -> None:
+        """Extract a live JPEG frame from an early HLS video segment while downloading."""
+        sample_file = ""
+        try:
+            from .binaries import ffmpeg_path
+            ff = ffmpeg_path()
+            if not ff or not sample_bytes:
+                return
+            thumb_dir = os.path.join(_effective_data_dir(), "thumbnails")
+            os.makedirs(thumb_dir, exist_ok=True)
+            thumb_file = os.path.join(thumb_dir, f"{task.id}.jpg")
+            ext = "mp4" if is_fmp4 else "ts"
+            sample_file = os.path.join(thumb_dir, f".sample_{task.id}.{ext}")
+            with open(sample_file, "wb") as f:
+                f.write(sample_bytes)
+            cmd = [
+                ff, "-y", "-hide_banner", "-loglevel", "error",
+                "-i", sample_file,
+                "-vframes", "1",
+                "-vf", "scale=320:-2",
+                "-q:v", "3",
+                thumb_file,
+            ]
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                **popen_kwargs(),
+            )
+            await asyncio.wait_for(proc.wait(), timeout=8.0)
+            if os.path.isfile(thumb_file) and os.path.getsize(thumb_file) > 100:
+                task.thumbnail = f"/api/thumbnail/{task.id}?v=1"
+                self._save_history()
+        except Exception as e:
+            logger.debug(f"Live segment thumbnail error: {e}")
+        finally:
+            if sample_file and os.path.isfile(sample_file):
+                try:
+                    os.remove(sample_file)
+                except OSError:
+                    pass
 
     async def _generate_and_set_thumbnail(self, task: DownloadTask) -> None:
         try:

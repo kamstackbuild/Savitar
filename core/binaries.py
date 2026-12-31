@@ -22,7 +22,7 @@ from pathlib import Path
 
 IS_WIN = sys.platform == "win32"
 EXE = ".exe" if IS_WIN else ""
-BUILD_PROVENANCE_TAG = "Savitar-CleanPC-Verified-Build-v1.1.0"
+BUILD_PROVENANCE_TAG = "Savitar-CleanPC-Verified-Build-v1.1.1"
 
 
 def resource_root() -> Path:

@@ -61,7 +61,7 @@ class AppSettings:
     window_width: int = 900
     window_height: int = 680
     github_repo: str = 'kamstackbuild/Savitar'
-    app_version: str = '1.1.0'
+    app_version: str = '1.1.1'
     quick_download_shortcut: bool = True
     preferred_quality: str = '1080p'  # '1080p' | 'max' | 'best' | '720p' | '480p' | '360p' | 'audio'
     speed_limit_kbps: int = 0  # 0 = unlimited, > 0 = maximum speed in KB/s

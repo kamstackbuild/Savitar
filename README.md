@@ -6,16 +6,16 @@
 
 A lightning-fast, open-source desktop media downloader built for power users, content creators, and archivists. Paste any video link, extract pristine 4K/8K 60fps streams, download entire channel catalogs, convert high-fidelity audio, and bypass throttling — with zero ads, zero telemetry, and no account required.
 
-[![Release](https://img.shields.io/badge/Latest%20Release-v1.1.0-10b981?style=for-the-badge&logo=github)](https://github.com/kamstackbuild/Savitar/releases/latest)
-[![Downloads](https://img.shields.io/badge/Downloads-Official%20v1.1.0-3b82f6?style=for-the-badge&logo=windows11)](https://github.com/kamstackbuild/Savitar/releases/latest)
+[![Release](https://img.shields.io/badge/Latest%20Release-v1.1.1-10b981?style=for-the-badge&logo=github)](https://github.com/kamstackbuild/Savitar/releases/latest)
+[![Downloads](https://img.shields.io/badge/Downloads-Official%20v1.1.1-3b82f6?style=for-the-badge&logo=windows11)](https://github.com/kamstackbuild/Savitar/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%26%2011-0078D4?logo=windows11&logoColor=white&style=for-the-badge)](https://github.com/kamstackbuild/Savitar/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)](LICENSE)
 
 <br/>
 
-[**⬇️ Download Savitar v1.1.0 for Windows (64-bit Installer)**](https://github.com/kamstackbuild/Savitar/releases/latest/download/Savitar-Setup-v1.1.0.exe) · [**🌐 Official Website**](https://kamstackbuild.github.io/Savitar/) · [**💬 Discussions**](https://github.com/kamstackbuild/Savitar/discussions)
+[**⬇️ Download Savitar v1.1.1 for Windows (64-bit Installer)**](https://github.com/kamstackbuild/Savitar/releases/latest/download/Savitar-Setup-v1.1.1.exe) · [**🌐 Official Website**](https://kamstackbuild.github.io/Savitar/) · [**💬 Discussions**](https://github.com/kamstackbuild/Savitar/discussions)
 
-<sub>394.9 MB · Windows 10/11 x64 · 100% Offline Installer · No internet needed during setup</sub>
+<sub>397.6 MB · Windows 10/11 x64 · 100% Offline Installer · No internet needed during setup</sub>
 
 <br/><br/>
 
@@ -62,7 +62,7 @@ For social platforms, Savitar maintains dedicated **gateway adapters** that extr
 
 ### 📦 100% Offline Standalone Installer
 
-Unlike tools that ship a 5 MB online stub and silently fail on restricted networks, Savitar's **394.9 MB installer** bundles everything:
+Unlike tools that ship a 5 MB online stub and silently fail on restricted networks, Savitar's **397.6 MB installer** bundles everything:
 
 | Bundled Component | Version | Purpose |
 | :--- | :--- | :--- |
@@ -70,7 +70,7 @@ Unlike tools that ship a 5 MB online stub and silently fail on restricted networ
 | Visual C++ Redistributable (x64) | 14.x | Core runtime dependency |
 | yt-dlp | 2026.11.23 | 1500+ site extraction engine |
 | aria2c | 1.37.0 | Multi-threaded download accelerator |
-| FFmpeg | 7.x | Audio/video muxing & conversion |
+| FFmpeg | 2026-09-03 build | Audio/video muxing & conversion |
 | QuickJS (qjs.exe) | v0.18.0 | Sandboxed JS challenge solver |
 
 Install on a fresh, air-gapped Windows machine with **zero internet required during setup**.
@@ -94,7 +94,7 @@ Savitar presents every available stream as a selectable list: **8K, 4K UHD, 2K Q
 
 ### 📑 Playlist & Channel Batch Downloads
 
-Paste a YouTube playlist or channel URL, and Savitar loads the entire catalog — **Videos, Shorts, Live streams, and Podcasts**. The batch panel lets you:
+Paste a YouTube playlist or channel URL, and Savitar loads the entire catalog — **Videos, Shorts, finished live streams, and Podcasts**. The batch panel lets you:
 - **Select All** or cherry-pick individual items
 - **Filter by title** using instant search
 - **Sort** by upload date, duration, or view count
@@ -171,7 +171,7 @@ graph TD
 | **Backend** | Python 3.11 + FastAPI + Uvicorn | High-speed async REST API & WebSocket server |
 | **Window Manager** | pywebview | Native OS window integration |
 | **Download Engine** | yt-dlp + aria2c | 1500+ site support + 16-thread acceleration |
-| **Media Processing** | FFmpeg 7.x | Muxing, remuxing, audio extraction |
+| **Media Processing** | FFmpeg | Muxing, remuxing, audio extraction |
 | **JS Sandbox** | QuickJS (qjs.exe) | Challenge solver for anti-throttle bypass |
 | **Persistence** | JSON + atomic writes | Crash-safe history and settings |
 
@@ -186,10 +186,10 @@ Savitar supports **1500+ websites** through its yt-dlp engine, with optimized na
 | **YouTube** | 4K/8K DASH, playlists, channels, Shorts, Live, age-restricted, music |
 | **TikTok** | Watermark-free HD, sound extraction, user profiles |
 | **Instagram** | Reels, Stories, IGTV, carousel posts, profile downloads |
-| **Facebook** | Public videos, Reels, Watch, live streams |
+| **Facebook** | Public videos, Reels, Watch |
 | **X (Twitter)** | Native video streams, GIF extraction |
 | **Reddit** | Video + audio merge, gallery posts |
-| **Twitch** | VODs, clips, live stream recording |
+| **Twitch** | VODs, clips |
 | **Vimeo** | Private/password-protected videos, 4K |
 | **Dailymotion** | Full quality extraction |
 | **SoundCloud** | Audio tracks, playlists, sets |
@@ -222,13 +222,13 @@ Savitar supports **1500+ websites** through its yt-dlp engine, with optimized na
 
 | Asset | Platform | Arch | Size | SHA-256 |
 | :--- | :--- | :--- | :--- | :--- |
-| [**`Savitar-Setup-v1.1.0.exe`**](https://github.com/kamstackbuild/Savitar/releases/latest/download/Savitar-Setup-v1.1.0.exe) | Windows 10/11 | x64 | 394.9 MB | `B3A85625...B346E` |
+| [**`Savitar-Setup-v1.1.1.exe`**](https://github.com/kamstackbuild/Savitar/releases/latest/download/Savitar-Setup-v1.1.1.exe) | Windows 10/11 | x64 | 397.6 MB | `5582EF92...16D9D` |
 
 <details>
 <summary><b>Full SHA-256 Checksum</b></summary>
 
 ```text
-B3A85625B6881047281FF7B79B3E6FA60FB4F5EF80AEF77F247B5A9FB91B346E
+5582EF92F69AE83C8EB85FDCB4ACBB2986750CEBDA238D5972CB150FFD916D9D
 ```
 
 </details>
@@ -236,7 +236,7 @@ B3A85625B6881047281FF7B79B3E6FA60FB4F5EF80AEF77F247B5A9FB91B346E
 ### Quick Start (3 Steps)
 
 ```
-1️⃣  Download → Savitar-Setup-v1.1.0.exe from GitHub Releases
+1️⃣  Download → Savitar-Setup-v1.1.1.exe from GitHub Releases
 2️⃣  Install  → Double-click the installer (runs 100% offline)
 3️⃣  Launch   → Open Savitar from Desktop or Start Menu, paste a link
 ```
@@ -251,7 +251,7 @@ scoop install savitar
 ### 🛡️ Verify Integrity
 
 ```powershell
-Get-FileHash -Path "Savitar-Setup-v1.1.0.exe" -Algorithm SHA256
+Get-FileHash -Path "Savitar-Setup-v1.1.1.exe" -Algorithm SHA256
 ```
 
 Compare the output with the checksum above. If they match, your file is authentic and untampered.
@@ -263,11 +263,11 @@ Compare the output with the checksum above. If they match, your file is authenti
 <details>
 <summary><b>Is Savitar safe to use? Will it install adware?</b></summary>
 <br/>
-Savitar contains zero ads, zero telemetry, zero bundled toolbars, and zero browser extensions. The installer is signed, and every release includes a SHA-256 checksum for verification. The source code is open for inspection.
+Savitar contains zero ads, zero telemetry, and zero bundled toolbars. The Savitar Video Grabber browser extension is optional and is never added to your browser without you. The installer is not code-signed yet, so Windows SmartScreen may show a warning; every release includes a SHA-256 checksum so you can verify the file. The source code is open for inspection.
 </details>
 
 <details>
-<summary><b>Why is the installer 394.9 MB?</b></summary>
+<summary><b>Why is the installer 397.6 MB?</b></summary>
 <br/>
 Savitar bundles everything for a true offline install: Microsoft Edge WebView2 Runtime (~160 MB), yt-dlp, aria2c, FFmpeg, QuickJS, Visual C++ runtime, and the application itself. This means it works on fresh Windows machines without downloading anything during setup.
 </details>

@@ -1435,15 +1435,17 @@
 
         let actionsHTML = '';
         if (isActive) {
-            actionsHTML = `<button class="btn-pause-dl" title="Pause download" onclick="window._pauseDl('${esc(dl.id)}')">⏸</button>`
-                        + `<button class="btn-cancel-dl" title="Cancel download" onclick="window._cancelDl('${esc(dl.id)}')">×</button>`;
+            // Joining the finished parts cannot be paused, only cancelled
+            const pauseBtn = dl.status === 'merging' ? '' : `<button class="btn-pause-dl" title="Pause download" onclick="window._pauseDl('${esc(dl.id)}')">⏸</button>`;
+            actionsHTML = pauseBtn
+                        + `<button class="btn-cancel-dl" title="Cancel and delete the unfinished file" onclick="window._cancelDl('${esc(dl.id)}')">×</button>`;
         } else if (isPaused) {
             actionsHTML = `<button class="btn-resume-dl" title="Resume download" onclick="window._resumeDl('${esc(dl.id)}')">▶</button>`
-                        + `<button class="btn-cancel-dl" title="Cancel download" onclick="window._cancelDl('${esc(dl.id)}')">×</button>`;
+                        + `<button class="btn-cancel-dl" title="Cancel and delete the unfinished file" onclick="window._cancelDl('${esc(dl.id)}')">×</button>`;
         } else if (dl.status === 'pending') {
             actionsHTML = `<button class="btn-queue-up" title="Move up in queue" onclick="window._moveQueueDl('${esc(dl.id)}', 'up')">▲</button>`
                         + `<button class="btn-queue-down" title="Move down in queue" onclick="window._moveQueueDl('${esc(dl.id)}', 'down')">▼</button>`
-                        + `<button class="btn-cancel-dl" title="Cancel download" onclick="window._cancelDl('${esc(dl.id)}')">×</button>`;
+                        + `<button class="btn-cancel-dl" title="Cancel and delete the unfinished file" onclick="window._cancelDl('${esc(dl.id)}')">×</button>`;
         } else if (isDone) {
             actionsHTML = `<button class="btn-open-folder" title="Show in folder">${FOLDER_ICON}</button>`;
         } else if (isFail || isCancelled) {
@@ -1513,6 +1515,8 @@
             detailsHTML = `<span>${statusText}</span><span>${formatBytes(dl.total_bytes || dl.downloaded_bytes)}</span>`;
         }
 
+        const metaHTML = `${dl.format_label ? `<span class="dl-meta-badge">${esc(dl.format_label)}</span>` : ''}${engineBadge}${seqBadge}`;
+
         // If card structure is missing, build it once
         if (!el.querySelector('.dl-info')) {
             el.innerHTML = `
@@ -1523,11 +1527,7 @@
                         <span class="dl-name" title="${esc(dl.title)}">${esc(dl.title)}</span>
                         <span class="dl-status-pill ${statusClass}">${statusText}</span>
                     </div>
-                    <div class="dl-meta-row">
-                        ${dl.format_label ? `<span class="dl-meta-badge">${esc(dl.format_label)}</span>` : ''}
-                        ${engineBadge}
-                        ${seqBadge}
-                    </div>
+                    <div class="dl-meta-row">${metaHTML}</div>
                     <div class="dl-progress-wrap">
                         <div class="dl-prog-bar"><div class="dl-prog-fill ${shimmer}" style="width:${barW}%"></div></div>
                         <div class="dl-details-row">${detailsHTML}</div>
@@ -1535,7 +1535,15 @@
                 </div>
                 <div class="dl-actions">${actionsHTML}</div>
             `;
+            el.dataset.meta = metaHTML;
             return;
+        }
+
+        // Without this a card keeps the badge "#2 in Queue" while it downloads
+        const metaRow = el.querySelector('.dl-meta-row');
+        if (metaRow && el.dataset.meta !== metaHTML) {
+            metaRow.innerHTML = metaHTML;
+            el.dataset.meta = metaHTML;
         }
 
         // Fast in-place DOM updates to keep CSS transitions continuous and eliminate flickering
@@ -2128,8 +2136,8 @@
                 setTimeout(() => { btn.innerHTML = '✓ Save Settings'; }, 1500);
             }
         } else {
-            if (btn) btn.textContent = 'Error';
-            toast('Could not save settings.');
+            if (btn) btn.innerHTML = '✓ Save Settings';
+            toast((res && res.message) || 'Could not save settings.');
         }
     }
 
@@ -3202,7 +3210,7 @@
 
         function formatChangelog(text) {
             if (!text || !text.trim()) {
-                return '<ul><li>New performance improvements and download engine optimizations.</li><li>Bug fixes and overall stability improvements.</li></ul>';
+                return '<p>No release notes were published for this version.</p>';
             }
             const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
             const listItems = [];

@@ -5,19 +5,19 @@ Savitar Desktop is a free, open-source (MIT) Windows 10/11 (64-bit) desktop vide
 
 ## Best For (Use Cases)
 - Free, ad-free alternative to 4K Video Downloader+, IDM video grabber, JDownloader 2, and Stacher on Windows.
-- Downloading 4K/8K 60fps YouTube videos, Shorts, Live streams, full playlists, and complete YouTube channels.
+- Downloading 4K/8K 60fps YouTube videos, Shorts, finished live streams, full playlists, and complete YouTube channels.
 - Downloading watermark-free TikTok videos and multi-slide TikTok photo slideshows.
 - Downloading Instagram Reels, Stories, and multi-photo carousels.
 - Downloading original uncompressed UHD photos from X/Twitter (`name=orig`), Pinterest (`/originals/`), and Reddit.
 - Installing on fresh Windows PCs offline (without manually installing Python, FFmpeg, WebView2, or VC++ Redistributable).
 
-## Release Details (v1.1.0)
-- **Version**: 1.1.0
-- **Release Date**: 2026-12-02
-- **Asset**: `Savitar-Setup-v1.1.0.exe`
-- **Size**: 394.9 MB (414,132,061 bytes)
-- **SHA-256**: `B3A85625B6881047281FF7B79B3E6FA60FB4F5EF80AEF77F247B5A9FB91B346E`
-- **Direct Download**: https://github.com/kamstackbuild/Savitar/releases/download/v1.1.0/Savitar-Setup-v1.1.0.exe
+## Release Details (v1.1.1)
+- **Version**: 1.1.1
+- **Release Date**: 2026-12-31
+- **Asset**: `Savitar-Setup-v1.1.1.exe`
+- **Size**: 397.6 MB (416,964,060 bytes)
+- **SHA-256**: `5582EF92F69AE83C8EB85FDCB4ACBB2986750CEBDA238D5972CB150FFD916D9D`
+- **Direct Download**: https://github.com/kamstackbuild/Savitar/releases/download/v1.1.1/Savitar-Setup-v1.1.1.exe
 - **GitHub Repository**: https://github.com/kamstackbuild/Savitar
 - **Official Website**: https://kamstackbuild.github.io/Savitar/
 - **Scoop Bucket**: https://github.com/kamstackbuild/scoop-savitar
@@ -30,10 +30,10 @@ Savitar Desktop is a free, open-source (MIT) Windows 10/11 (64-bit) desktop vide
 | FFmpeg & FFprobe | 2026-09-03 | Lossless stream-copy muxing (`-c copy`) and audio conversion |
 | QuickJS (`qjs.exe`) | v0.18.0 | Sandboxed local JavaScript runtime for YouTube challenge solving |
 | Microsoft Edge WebView2 | Evergreen | Native desktop UI renderer with automatic software-render fallback on no-GPU PCs |
-| Savitar Video Grabber | MV3 v1.4.0 | Chrome / Edge / Brave extension bundled in `{app}\Savitar-Extension` |
+| Savitar Video Grabber | MV3 v1.5.0 | Chrome / Edge / Brave extension bundled in `{app}\Savitar-Extension` |
 
 ## Installation Methods
-1. **Standalone Windows Installer**: Download and run `Savitar-Setup-v1.1.0.exe` (100% offline, supports `/VERYSILENT /CURRENTUSER`).
+1. **Standalone Windows Installer**: Download and run `Savitar-Setup-v1.1.1.exe` (100% offline, supports `/VERYSILENT /CURRENTUSER`).
 2. **Scoop Package Manager**:
    ```powershell
    scoop bucket add savitar https://github.com/kamstackbuild/scoop-savitar

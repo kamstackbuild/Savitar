@@ -4,194 +4,372 @@
  * Includes universal media stream sniffing and adult content safety filtering.
  */
 
-// ── Adult Content Safety Filter ─────────────────────────────────────────────
-const RESTRICTED_ADULT_DOMAINS = [
-  "pornhub.com", "xvideos.com", "xnxx.com", "spankbang.com", "redtube.com",
-  "youporn.com", "xhamster.com", "chaturbate.com", "onlyfans.com", "stripchat.com",
-  "cam4.com", "bongacams.com", "livejasmin.com", "tubegalore.com", "eporner.com",
-  "beeg.com", "motherless.com", "heavy-r.com", "hqporner.com", "daftsex.com",
-  "txxx.com", "nuvid.com", "empflix.com", "tnaflix.com", "thumbzilla.com",
-  "brazzers.com", "bangbros.com", "naughtyamerica.com", "realitykings.com",
-  "tube8.com", "sunporno.com", "rule34video.com", "porntrex.com", "pornhat.com"
-];
+importScripts("shared.js");
 
-const RESTRICTED_KEYWORDS = [
-  "pornhub", "xvideos", "xnxx", "xhamster", "spankbang", "redtube", "youporn",
-  "eporner", "brazzers", "hentai", "nude", "porn", "xxx", "erotic"
-];
+const Shared = globalThis.SavitarShared;
+const {
+  isRestrictedAdultUrl, cleanMediaUrl, isChunkFragmentUrl, isBeaconOrTrackingUrl, DRM_MANIFEST_RE
+} = Shared;
 
-function isRestrictedAdultUrl(rawUrl) {
-  if (!rawUrl || typeof rawUrl !== "string") return false;
-  try {
-    const u = new URL(rawUrl);
-    const host = (u.hostname || "").toLowerCase();
-    if (RESTRICTED_ADULT_DOMAINS.some(d => host === d || host.endsWith("." + d))) {
-      return true;
-    }
-    const domainWithoutTld = host.split(".").slice(0, -1).join(".");
-    if (RESTRICTED_KEYWORDS.some(kw => domainWithoutTld.includes(kw))) {
-      return true;
-    }
-  } catch (_) {
-    const low = String(rawUrl).toLowerCase();
-    if (RESTRICTED_KEYWORDS.some(kw => low.includes(kw))) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function cleanMediaUrl(rawUrl) {
-  if (!rawUrl || typeof rawUrl !== "string") return "";
-  if (rawUrl.startsWith("blob:") || rawUrl.startsWith("data:") || rawUrl.startsWith("javascript:")) return "";
-  const noHash = rawUrl.split("#")[0].trim();
-  try {
-    const u = new URL(noHash);
-    // YouTube single video / shorts / live / share URL cleanup
-    const host = (u.hostname || "").toLowerCase();
-    if (host === "youtu.be" || host.endsWith(".youtu.be")) {
-      const id = u.pathname.replace(/^\/+/, "").split("/")[0];
-      if (id && id.length === 11) {
-        return `https://www.youtube.com/watch?v=${id}`;
-      }
-    }
-    if (host === "youtube.com" || host.endsWith(".youtube.com")) {
-      if (u.searchParams.has("v")) {
-        const v = u.searchParams.get("v");
-        if (v && v.length === 11) {
-          return `https://www.youtube.com/watch?v=${v}`;
-        }
-      }
-      if (u.pathname.startsWith("/shorts/")) {
-        const sid = u.pathname.split("/")[2];
-        if (sid && sid.length === 11) {
-          return `https://www.youtube.com/shorts/${sid}`;
-        }
-      }
-      if (u.pathname.startsWith("/live/") || u.pathname.startsWith("/embed/")) {
-        const lid = u.pathname.split("/")[2];
-        if (lid && lid.length === 11) {
-          return `https://www.youtube.com/watch?v=${lid}`;
-        }
-      }
-    }
-    // Twitter / X UHD photo upgrade to original camera RAW
-    if (u.hostname.includes("twimg.com") && u.pathname.includes("/media/")) {
-      u.searchParams.set("name", "orig");
-      return u.toString();
-    }
-    // Pinterest lossless originals upgrade
-    if (u.hostname.includes("pinimg.com") && /\/\d+x\//.test(u.pathname)) {
-      u.pathname = u.pathname.replace(/\/\d+x\//, "/originals/");
-      return u.toString();
-    }
-    return noHash;
-  } catch (_) {
-    return noHash;
-  }
-}
-
-function isChunkFragmentUrl(rawUrl) {
-  if (!rawUrl || typeof rawUrl !== "string") return false;
-  const clean = cleanMediaUrl(rawUrl).toLowerCase();
-  return (
-    clean.endsWith(".ts") ||
-    clean.endsWith(".m4s") ||
-    clean.endsWith(".key") ||
-    clean.includes("/seg-") ||
-    clean.includes("/segment-") ||
-    clean.includes("/fragment-")
-  );
-}
-
-function isBeaconOrTrackingUrl(url) {
-  if (!url || typeof url !== "string") return false;
-  try {
-    const u = new URL(url);
-    const p = u.pathname.toLowerCase();
-    if (/\.(gif|png|jpe?g|webp|svg|ico|css|js|json|xml|txt|html|htm)(\?.*)?$/i.test(p)) return true;
-    if (p.includes("/ping") || p.includes("/beacon") || p.includes("/analytics") || p.includes("/telemetry")) return true;
-    if (u.hostname.includes("jwpltx.com") || u.hostname.includes("google-analytics") || u.hostname.includes("doubleclick")) return true;
-  } catch (_) {}
-  return false;
-}
-
-// ── Universal Media Stream Sniffer (Passive) ────────────────────────────────
+// ── Universal Media Stream Sniffer & Header Capture (Session-Persisted) ────
 // Map<tabId, Map<streamUrl, streamMeta>>
 const sniffedStreamsByTab = new Map();
+// Map<tabId, Map<url, { headers: Record<string,string>, ts: number }>>
+const capturedHeadersByTab = new Map();
 
-function recordSniffedStream(tabId, rawStreamUrl, type, size, initiator = "", documentUrl = "") {
-  if (tabId < 0 || !rawStreamUrl) return;
-  const streamUrl = cleanMediaUrl(rawStreamUrl);
-  if (!streamUrl) return;
-  if (isRestrictedAdultUrl(streamUrl)) return; // Never capture from restricted adult sites
-  if (isBeaconOrTrackingUrl(streamUrl)) return; // Never capture image tracking beacons/pixels
-  // Exclude raw fragment segments and chunk fragments from primary stream list
-  if (/\.(ts|m4s|aac|key)(\?.*)?$/i.test(streamUrl) || isChunkFragmentUrl(streamUrl)) return;
+const ALLOWED_CAPTURE_HEADERS = new Map([
+  ["referer", "Referer"],
+  ["origin", "Origin"],
+  ["user-agent", "User-Agent"],
+  ["cookie", "Cookie"],
+  ["authorization", "Authorization"],
+  ["accept", "Accept"],
+  ["accept-language", "Accept-Language"],
+  ["sec-fetch-site", "Sec-Fetch-Site"],
+  ["sec-fetch-mode", "Sec-Fetch-Mode"],
+  ["sec-fetch-dest", "Sec-Fetch-Dest"]
+]);
+
+const MAX_HEADERS_PER_TAB = 80;
+const MAX_TOTAL_HEADER_ENTRIES = 400;
+const MAX_STREAMS_PER_TAB = 30;
+const MAX_MANIFEST_CHARS = 2 * 1024 * 1024;
+// chrome.storage.session holds 10 MB in total, so only this much manifest text is kept there
+const MAX_PERSISTED_MANIFEST_CHARS = 3 * 1024 * 1024;
+
+// Tabs whose page labels itself adult (rating meta tag), reported by the content script
+const adultTabs = new Set();
+
+let sessionHydrated = false;
+let sessionHydratePromise = null;
+let sessionPersistTimer = null;
+
+function ensureSessionHydrated() {
+  if (sessionHydrated) return Promise.resolve();
+  if (sessionHydratePromise) return sessionHydratePromise;
+  sessionHydratePromise = (async () => {
+    try {
+      if (!chrome.storage || !chrome.storage.session) {
+        sessionHydrated = true;
+        return;
+      }
+      const data = await chrome.storage.session.get(["savitar_session_streams", "savitar_session_headers", "savitar_adult_tabs"]);
+      if (data && Array.isArray(data.savitar_adult_tabs)) data.savitar_adult_tabs.forEach(id => adultTabs.add(id));
+      if (data && data.savitar_session_streams && typeof data.savitar_session_streams === "object") {
+        for (const [tidStr, arr] of Object.entries(data.savitar_session_streams)) {
+          const tid = parseInt(tidStr, 10);
+          if (!Number.isFinite(tid) || !Array.isArray(arr)) continue;
+          let tabMap = sniffedStreamsByTab.get(tid);
+          if (!tabMap) {
+            tabMap = new Map();
+            sniffedStreamsByTab.set(tid, tabMap);
+          }
+          for (const item of arr) {
+            if (item && item.url && !tabMap.has(item.url)) {
+              tabMap.set(item.url, item);
+            }
+          }
+        }
+      }
+      if (data && data.savitar_session_headers && typeof data.savitar_session_headers === "object") {
+        for (const [tidStr, entries] of Object.entries(data.savitar_session_headers)) {
+          const tid = parseInt(tidStr, 10);
+          if (!Number.isFinite(tid) || !Array.isArray(entries)) continue;
+          let hMap = capturedHeadersByTab.get(tid);
+          if (!hMap) {
+            hMap = new Map();
+            capturedHeadersByTab.set(tid, hMap);
+          }
+          for (const [u, val] of entries) {
+            if (u && val && val.headers && !hMap.has(u)) {
+              hMap.set(u, val);
+            }
+          }
+        }
+      }
+    } catch (_) {
+    } finally {
+      sessionHydrated = true;
+    }
+  })();
+  return sessionHydratePromise;
+}
+
+function schedulePersistSession() {
+  if (!chrome.storage || !chrome.storage.session) return;
+  if (sessionPersistTimer) clearTimeout(sessionPersistTimer);
+  sessionPersistTimer = setTimeout(() => {
+    sessionPersistTimer = null;
+    try {
+      const streamsObj = {};
+      // A manifest is persisted whole or not at all. Half a playlist would download as
+      // half a video; without a body the desktop app fetches the playlist again itself.
+      let budget = MAX_PERSISTED_MANIFEST_CHARS;
+      const keepBody = new Set();
+      const withBody = [...sniffedStreamsByTab.values()].flatMap(m => [...m.values()]).filter(m => m.manifestBody);
+      for (const m of withBody.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))) {
+        if (m.manifestBody.length > budget) continue;
+        budget -= m.manifestBody.length;
+        keepBody.add(m);
+      }
+      for (const [tid, tabMap] of sniffedStreamsByTab.entries()) {
+        streamsObj[String(tid)] = Array.from(tabMap.values()).map(m => {
+          const copy = { ...m };
+          if (!keepBody.has(m)) delete copy.manifestBody;
+          return copy;
+        });
+      }
+      const headersObj = {};
+      for (const [tid, hMap] of capturedHeadersByTab.entries()) {
+        headersObj[String(tid)] = Array.from(hMap.entries()).slice(-MAX_HEADERS_PER_TAB);
+      }
+      chrome.storage.session.set({
+        savitar_session_streams: streamsObj,
+        savitar_session_headers: headersObj,
+        savitar_adult_tabs: [...adultTabs]
+      }).catch(() => {});
+    } catch (_) {}
+  }, 250);
+}
+
+// Kick off hydration immediately when MV3 service worker wakes
+ensureSessionHydrated();
+
+function recordCapturedHeaders(tabId, rawUrl, requestHeaders) {
+  if (tabId < 0 || !rawUrl || !Array.isArray(requestHeaders)) return;
+  if (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://")) return;
+  if (rawUrl.startsWith("http://127.0.0.1") || rawUrl.startsWith("http://localhost")) return;
+  if (isRestrictedAdultUrl(rawUrl) || isChunkFragmentUrl(rawUrl)) return;
+
+  const clean = cleanMediaUrl(rawUrl);
+  if (!clean) return;
+
+  const sanitized = {};
+  for (const h of requestHeaders) {
+    if (!h || !h.name || typeof h.value !== "string") continue;
+    const canon = ALLOWED_CAPTURE_HEADERS.get(h.name.toLowerCase());
+    if (!canon) continue;
+    const val = h.value.replace(/[\r\n]/g, "").trim();
+    if (val) sanitized[canon] = val;
+  }
+  if (!Object.keys(sanitized).length) return;
+
+  let hMap = capturedHeadersByTab.get(tabId);
+  if (!hMap) {
+    hMap = new Map();
+    capturedHeadersByTab.set(tabId, hMap);
+  }
+  if (hMap.has(clean)) {
+    hMap.delete(clean);
+  }
+  hMap.set(clean, { headers: sanitized, ts: Date.now() });
+  // Evict the oldest entry, but keep the headers of streams we may be asked to download
+  const wanted = sniffedStreamsByTab.get(tabId);
+  while (hMap.size > MAX_HEADERS_PER_TAB) {
+    let victim = null;
+    for (const key of hMap.keys()) {
+      if (key === clean || (wanted && wanted.has(key))) continue;
+      victim = key;
+      break;
+    }
+    hMap.delete(victim === null ? hMap.keys().next().value : victim);
+  }
+
+  // Enforce global ring-buffer cap across tabs
+  let total = 0;
+  for (const m of capturedHeadersByTab.values()) total += m.size;
+  if (total > MAX_TOTAL_HEADER_ENTRIES) {
+    for (const [tid, m] of capturedHeadersByTab.entries()) {
+      if (tid === tabId) continue;
+      while (m.size > 0 && total > MAX_TOTAL_HEADER_ENTRIES) {
+        const k = m.keys().next().value;
+        m.delete(k);
+        total--;
+      }
+      if (m.size === 0) capturedHeadersByTab.delete(tid);
+      if (total <= MAX_TOTAL_HEADER_ENTRIES) break;
+    }
+  }
+  schedulePersistSession();
+}
+
+function getCapturedHeadersForUrl(tabId, rawUrl, fallbackStreamUrl = "") {
+  const candidates = [cleanMediaUrl(rawUrl), rawUrl, cleanMediaUrl(fallbackStreamUrl), fallbackStreamUrl].filter(Boolean);
+  // 1. Exact URL match in same tab
+  if (tabId != null && capturedHeadersByTab.has(tabId)) {
+    const hMap = capturedHeadersByTab.get(tabId);
+    for (const u of candidates) {
+      if (hMap.has(u)) return { ...hMap.get(u).headers };
+    }
+  }
+  // 2. Exact URL match across any tab
+  for (const hMap of capturedHeadersByTab.values()) {
+    for (const u of candidates) {
+      if (hMap.has(u)) return { ...hMap.get(u).headers };
+    }
+  }
+  // 3. Same-origin fallback in same tab (handles variant playlists under same CDN host)
+  if (tabId != null && capturedHeadersByTab.has(tabId) && candidates[0]) {
+    try {
+      const targetOrigin = new URL(candidates[0]).origin;
+      const hMap = capturedHeadersByTab.get(tabId);
+      const entries = Array.from(hMap.entries()).reverse();
+      for (const [u, entry] of entries) {
+        try {
+          if (new URL(u).origin === targetOrigin && entry && entry.headers) {
+            return { ...entry.headers };
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
+  return {};
+}
+
+function toPublicStreamMeta(meta) {
+  if (!meta) return null;
+  const pub = { ...meta };
+  pub.hasManifest = Boolean(meta.manifestBody);
+  delete pub.manifestBody;
+  return pub;
+}
+
+function evictOneStream(tabMap) {
+  // Playlists describe the whole video, so loose files go first, oldest first
+  const entries = [...tabMap.values()];
+  const files = entries.filter(m => m.streamType === "direct" && !m.playing);
+  const guesses = files.filter(m => !m.mediaVerified);
+  const victim = [guesses, files, entries].find(list => list.length)
+    .reduce((old, m) => ((m.timestamp || 0) < (old.timestamp || 0) ? m : old));
+  tabMap.delete(victim.url);
+}
+
+/**
+ * Remember a stream seen in a tab. `info` may carry: streamType, size, height,
+ * duration, poster, playing, isDrm, isLive, audioOnly, isSubtitle, variants,
+ * subtitles, childUrls, manifestBody, inpageVerified, mediaVerified, initiator,
+ * documentUrl, pageUrl, title, tabTitle.
+ */
+function recordSniffedStream(tabId, rawStreamUrl, type, info = {}) {
+  if (tabId == null || tabId < 0 || !rawStreamUrl || adultTabs.has(tabId)) return null;
+  if ([info.initiator, info.documentUrl, info.pageUrl].some(isRestrictedAdultUrl)) return null;
+  const url = cleanMediaUrl(rawStreamUrl);
+  if (!url) return null;
+  const streamType = info.streamType || Shared.streamTypeOf(type);
+  if (!Shared.isMediaUrl(url, { ...info, streamType })) return null;
 
   let tabMap = sniffedStreamsByTab.get(tabId);
   if (!tabMap) {
     tabMap = new Map();
     sniffedStreamsByTab.set(tabId, tabMap);
   }
-  if (!tabMap.has(streamUrl)) {
-    if (tabMap.size >= 30) {
-      const oldest = tabMap.keys().next().value;
-      tabMap.delete(oldest);
-    }
-    const meta = {
-      url: streamUrl,
-      type: type,
-      size: size || 0,
-      initiator: initiator || "",
-      documentUrl: documentUrl || "",
-      timestamp: Date.now()
-    };
-    tabMap.set(streamUrl, meta);
+  const existing = tabMap.get(url);
+  if (!existing && tabMap.size >= MAX_STREAMS_PER_TAB) evictOneStream(tabMap);
 
-    // Notify tab immediately (0ms push notification)
-    try {
-      chrome.tabs.sendMessage(tabId, {
-        type: "SAVITAR_STREAM_SNIFFED",
-        stream: meta
-      }).catch(() => {});
-    } catch (_) {}
-
-    // Asynchronously enrich with top tab's title & URL for iframe players where cross-origin DOM is blocked
-    if (tabId && tabId > 0) {
-      try {
-        chrome.tabs.get(tabId, (tab) => {
-          if (!chrome.runtime.lastError && tab) {
-            if (tab.title) meta.tabTitle = tab.title;
-            if (tab.url) meta.tabUrl = tab.url;
-          }
-        });
-      } catch (_) {}
+  const meta = existing || { url, type, streamType, size: 0, timestamp: Date.now() };
+  let changed = !existing;
+  const set = (key, value) => {
+    if (JSON.stringify(meta[key]) !== JSON.stringify(value)) {
+      meta[key] = value;
+      changed = true;
     }
+  };
+  if (type && (!meta.type || info.mediaVerified || info.inpageVerified)) set("type", type);
+  if (info.streamType) set("streamType", info.streamType);
+  if (info.size > (meta.size || 0)) set("size", info.size);
+  for (const key of ["height", "duration"]) {
+    if (Number(info[key]) > 0) set(key, Math.round(Number(info[key])));
   }
+  for (const key of ["inpageVerified", "mediaVerified"]) if (info[key]) set(key, true);
+  for (const key of ["isDrm", "isLive", "audioOnly", "isSubtitle"]) if (info[key] != null) set(key, Boolean(info[key]));
+  for (const key of ["variants", "subtitles", "childUrls"]) {
+    if (Array.isArray(info[key]) && info[key].length) set(key, info[key]);
+  }
+  for (const key of ["poster", "pageUrl", "title", "tabTitle", "initiator", "documentUrl", "mime"]) {
+    if (info[key] && !meta[key]) meta[key] = info[key];
+  }
+  if (info.frameId >= 0 && meta.frameId == null) meta.frameId = info.frameId;
+  if (info.manifestBody) meta.manifestBody = info.manifestBody;
+  if (info.playing) {
+    if (!meta.playing) {
+      for (const other of tabMap.values()) other.playing = false;
+      set("playing", true);
+      meta.timestamp = Date.now();
+    }
+  } else if (info.playing === false) {
+    meta.playing = false;
+  }
+
+  if (!existing) tabMap.set(url, meta);
+  if (!changed) return meta;
+  schedulePersistSession();
+
+  chrome.tabs.sendMessage(
+    tabId, { type: "SAVITAR_STREAM_SNIFFED", stream: toPublicStreamMeta(meta) }, { frameId: 0 }
+  ).catch(() => {});
+  return meta;
+}
+
+function forgetTab(tabId) {
+  sniffedStreamsByTab.delete(tabId);
+  capturedHeadersByTab.delete(tabId);
+  adultTabs.delete(tabId);
+  schedulePersistSession();
+}
+
+/** Streams of a tab with the real video first and playlist pieces removed. */
+function rankedStreams(tabId) {
+  const tabMap = sniffedStreamsByTab.get(tabId);
+  return tabMap ? Shared.rankStreams([...tabMap.values()]) : [];
 }
 
 // Clean up closed tabs
+chrome.tabs.onRemoved.addListener((tabId) => forgetTab(tabId));
+
+// Start fresh when the tab has really moved to another page. A navigation that turns into a
+// file download or opens another app never commits, so the page keeps its detected videos.
+const navigationStart = new Map();
+chrome.webNavigation.onBeforeNavigate.addListener((details) => {
+  if (details.frameId === 0) navigationStart.set(details.tabId, details.timeStamp);
+});
+chrome.webNavigation.onCommitted.addListener(async (details) => {
+  if (details.frameId !== 0) return;
+  const { tabId } = details;
+  const since = navigationStart.get(tabId) || details.timeStamp;
+  navigationStart.delete(tabId);
+  await ensureSessionHydrated();
+  adultTabs.delete(tabId);
+  for (const [url, meta] of sniffedStreamsByTab.get(tabId) || []) {
+    if ((meta.timestamp || 0) < since) sniffedStreamsByTab.get(tabId).delete(url);
+  }
+  for (const [url, entry] of capturedHeadersByTab.get(tabId) || []) {
+    if ((entry.ts || 0) < since) capturedHeadersByTab.get(tabId).delete(url);
+  }
+  schedulePersistSession();
+});
+
+// In-page navigation (single-page sites): the previous video's streams no longer apply, but
+// the player may already have asked for the next one just before the address changed.
+const lastTabUrl = new Map();
+chrome.webNavigation.onCommitted.addListener((details) => {
+  if (details.frameId === 0) lastTabUrl.set(details.tabId, details.url);
+});
+chrome.webNavigation.onHistoryStateUpdated.addListener(async (details) => {
+  if (details.frameId !== 0) return;
+  await ensureSessionHydrated();
+  const previous = lastTabUrl.get(details.tabId);
+  lastTabUrl.set(details.tabId, details.url);
+  const tabMap = sniffedStreamsByTab.get(details.tabId);
+  if (!tabMap || !previous || Shared.isSameVideoPage(previous, details.url)) return;
+  for (const [url, meta] of tabMap) {
+    if (Date.now() - (meta.timestamp || 0) > 3000) tabMap.delete(url);
+  }
+  schedulePersistSession();
+});
 chrome.tabs.onRemoved.addListener((tabId) => {
-  sniffedStreamsByTab.delete(tabId);
+  lastTabUrl.delete(tabId);
+  navigationStart.delete(tabId);
 });
-
-// Clean up navigated tabs on any page navigation
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (changeInfo.status === "loading") {
-    sniffedStreamsByTab.delete(tabId);
-  }
-});
-
-try {
-  if (chrome.webNavigation && chrome.webNavigation.onBeforeNavigate) {
-    chrome.webNavigation.onBeforeNavigate.addListener((details) => {
-      if (details.frameId === 0) {
-        sniffedStreamsByTab.delete(details.tabId);
-      }
-    });
-  }
-} catch (_) {}
 
 // ── Automatic Browser Cookie Grabber & Sync (YouTube Age-Restricted & Login Killer) ──
 let lastCookieSyncTime = 0;
@@ -257,104 +435,90 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   }
 });
 
-const YOUTUBE_URL_PATTERNS = [
-  "*://*.youtube.com/*",
-  "*://youtube.com/*",
-  "*://*.googlevideo.com/*",
-  "*://*.youtu.be/*",
-  "*://youtu.be/*"
-];
+// 1. Network sniffer, by address: sees requests even when the response comes from cache
+chrome.webRequest.onBeforeRequest.addListener(
+  (details) => {
+    if (details.tabId < 0 || details.type === "main_frame" || details.type === "sub_frame") return;
+    const type = Shared.mediaTypeFromUrl(details.url);
+    if (!type) return;
+    recordSniffedStream(details.tabId, details.url, type, {
+      initiator: details.initiator || "",
+      frameId: details.frameId
+    });
+  },
+  { urls: ["http://*/*", "https://*/*"] }
+);
 
-// 1. Pre-Cache Network Sniffer (catches requests BEFORE cache lookup - YouTube only)
+// 1b. Exact Browser Request Header Capture (Referer, Origin, Cookie, User-Agent, Authorization)
+// Limited to request types a player uses; images, styles and scripts are never recorded.
+const MEDIA_REQUEST_TYPES = ["media", "xmlhttprequest", "object", "other", "main_frame", "sub_frame"];
 try {
-  if (chrome.webRequest && chrome.webRequest.onBeforeRequest) {
-    chrome.webRequest.onBeforeRequest.addListener(
-      (details) => {
-        if (!details || details.tabId < 0) return;
-        const url = cleanMediaUrl(details.url);
-        if (!url || url.startsWith("chrome:") || url.startsWith("about:") || isRestrictedAdultUrl(url) || isChunkFragmentUrl(url)) return;
-
-        const low = url.toLowerCase();
-        const isMediaExt = /\.(m3u8|mpd|mp4|webm|m4v|flv|mp3|m4a|aac|ogg|wav)(\?.*)?$/i.test(url) ||
-          low.includes(".m3u8") || low.includes("/m3u8") ||
-          low.includes(".mpd") || low.includes("/hls/") ||
-          low.includes("/manifest") ||
-          low.includes("googlevideo.com/videoplayback");
-
-        if (isMediaExt && !isBeaconOrTrackingUrl(url)) {
-          let ext = "video";
-          if (low.includes(".m3u8") || low.includes("/m3u8")) ext = "m3u8";
-          else if (low.includes(".mpd")) ext = "mpd";
-          else if (low.includes(".webm")) ext = "webm";
-          else if (low.includes(".mp3") || low.includes(".m4a") || low.includes(".aac")) ext = "audio";
-          else ext = "mp4";
-
-          const initiator = details.initiator || details.documentUrl || "";
-          recordSniffedStream(details.tabId, url, ext, 0, initiator, details.documentUrl || "");
-        }
-      },
-      { urls: ["<all_urls>"] }
-    );
+  if (chrome.webRequest && chrome.webRequest.onBeforeSendHeaders) {
+    const onSendHeadersCb = (details) => {
+      if (!details || details.tabId < 0 || !details.url || !details.requestHeaders) return;
+      recordCapturedHeaders(details.tabId, details.url, details.requestHeaders);
+    };
+    try {
+      chrome.webRequest.onBeforeSendHeaders.addListener(
+        onSendHeadersCb,
+        { urls: ["<all_urls>"], types: MEDIA_REQUEST_TYPES },
+        ["requestHeaders", "extraHeaders"]
+      );
+    } catch (_) {
+      chrome.webRequest.onBeforeSendHeaders.addListener(
+        onSendHeadersCb,
+        { urls: ["<all_urls>"], types: MEDIA_REQUEST_TYPES },
+        ["requestHeaders"]
+      );
+    }
   }
 } catch (err) {
-  console.debug("Savitar onBeforeRequest registration:", err);
+  console.debug("Savitar onBeforeSendHeaders registration:", err);
 }
 
-// 2. Headers Received Listener (enriches with Content-Type & Content-Length)
-try {
-  if (chrome.webRequest && chrome.webRequest.onHeadersReceived) {
-    chrome.webRequest.onHeadersReceived.addListener(
-      (details) => {
-        if (!details || details.tabId < 0) return;
-        const url = cleanMediaUrl(details.url);
-        if (!url || url.startsWith("chrome:") || url.startsWith("about:") || isRestrictedAdultUrl(url) || isChunkFragmentUrl(url) || isBeaconOrTrackingUrl(url)) return;
+// 2. Network sniffer, by response: finds media whose address gives nothing away
+chrome.webRequest.onHeadersReceived.addListener(
+  (details) => {
+    if (details.tabId < 0) return;
+    let contentType = "";
+    let length = 0;
+    let rangeTotal = 0;
+    for (const h of details.responseHeaders || []) {
+      const name = h.name.toLowerCase();
+      if (name === "content-type") contentType = (h.value || "").toLowerCase();
+      else if (name === "content-length") length = parseInt(h.value, 10) || 0;
+      else if (name === "content-range") rangeTotal = parseInt((h.value || "").split("/")[1], 10) || 0;
+    }
+    if (details.statusCode >= 400) return;
+    if (contentType.startsWith("text/html")) {
+      // An address that only looked like media, e.g. a wiki page called "File:Clip.mp4"
+      const tabMap = sniffedStreamsByTab.get(details.tabId);
+      const known = tabMap && tabMap.get(cleanMediaUrl(details.url));
+      if (known && !known.inpageVerified) tabMap.delete(known.url);
+      return;
+    }
+    let type = "";
+    if (contentType.includes("mpegurl")) type = "m3u8";
+    else if (contentType.includes("dash+xml")) type = "mpd";
+    else if (contentType.startsWith("audio/")) type = "audio";
+    else if (contentType.startsWith("video/") && contentType !== "video/mp2t") type = contentType.includes("webm") ? "webm" : "mp4";
 
-        let contentType = "";
-        let contentLength = 0;
-        if (details.responseHeaders) {
-          for (const h of details.responseHeaders) {
-            const name = (h.name || "").toLowerCase();
-            if (name === "content-type") {
-              contentType = (h.value || "").toLowerCase();
-            } else if (name === "content-length") {
-              contentLength = parseInt(h.value, 10) || 0;
-            }
-          }
-        }
-
-        const isMediaMime = (
-          contentType.startsWith("video/") ||
-          contentType.startsWith("audio/") ||
-          contentType.includes("mpegurl") ||
-          contentType.includes("dash+xml")
-        );
-
-        const low = url.toLowerCase();
-        const isMediaExt = /\.(m3u8|mpd|mp4|webm|m4v|flv|mp3|m4a|aac|ogg|wav)(\?.*)?$/i.test(url) ||
-          low.includes(".m3u8") || low.includes("/m3u8") ||
-          low.includes(".mpd") || low.includes("/hls/") ||
-          low.includes("/manifest") ||
-          low.includes("googlevideo.com/videoplayback");
-
-        if (isMediaExt || (isMediaMime && (contentType.includes("mpegurl") || contentType.includes("dash") || contentLength > 250000))) {
-          let ext = "video";
-          if (low.includes(".m3u8") || low.includes("/m3u8") || contentType.includes("mpegurl")) ext = "m3u8";
-          else if (low.includes(".mpd") || contentType.includes("dash")) ext = "mpd";
-          else if (low.includes(".webm") || contentType.includes("webm")) ext = "webm";
-          else if (contentType.startsWith("audio/") || low.includes(".mp3") || low.includes(".m4a")) ext = "audio";
-          else ext = "mp4";
-
-          const initiator = details.initiator || details.documentUrl || "";
-          recordSniffedStream(details.tabId, url, ext, contentLength, initiator, details.documentUrl || "");
-        }
-      },
-      { urls: ["<all_urls>"] },
-      ["responseHeaders"]
-    );
-  }
-} catch (err) {
-  console.debug("Savitar webRequest listener registration:", err);
-}
+    const size = details.statusCode === 206 ? rangeTotal : length;
+    const isManifest = type === "m3u8" || type === "mpd";
+    const verified = isManifest || (Boolean(type) && size > 250000);
+    if (!verified) type = Shared.mediaTypeFromUrl(details.url);
+    if (!type) return;
+    recordSniffedStream(details.tabId, details.url, type, {
+      size: Shared.streamTypeOf(type) === "direct" ? size : 0,
+      mediaVerified: verified,
+      mime: contentType.split(";")[0].trim(),
+      initiator: details.initiator || "",
+      frameId: details.frameId
+    });
+  },
+  { urls: ["http://*/*", "https://*/*"] },
+  ["responseHeaders"]
+);
 
 const DEFAULT_PORTS = [48921, 48922, 48923, 48924, 48925];
 let cachedActivePort = null;
@@ -379,7 +543,7 @@ async function probeSinglePort(port, timeoutMs = 800) {
   return null;
 }
 
-async function findSavitarPort() {
+async function findSavitarPort(timeoutMs = 900) {
   const now = Date.now();
   if (cachedActivePort && (now - lastCheckTime < 15000)) {
     return cachedActivePort;
@@ -397,7 +561,7 @@ async function findSavitarPort() {
   }
 
   if (savedPort) {
-    const active = await probeSinglePort(savedPort, 500);
+    const active = await probeSinglePort(savedPort, Math.max(500, timeoutMs - 400));
     if (active) {
       cachedActivePort = active;
       lastCheckTime = now;
@@ -408,7 +572,7 @@ async function findSavitarPort() {
   // 2. Fast parallel race across all loopback candidates
   try {
     const probePromises = DEFAULT_PORTS.map(p =>
-      probeSinglePort(p, 900).then(port => {
+      probeSinglePort(p, timeoutMs).then(port => {
         if (port) return port;
         throw new Error("Port down");
       })
@@ -475,150 +639,231 @@ chrome.runtime.onInstalled.addListener(() => {
 });
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
-  if (info.menuItemId === "savitar-download-media") {
-    // Determine the most appropriate downloadable URL:
-    // 1. If right-clicking a link (e.g. video thumbnail, sidebar recommendation, playlist item), use linkUrl
-    // 2. If srcUrl is present and NOT an internal blob/data URL, use srcUrl
-    // 3. Fall back to current page URL or active tab URL
-    let targetUrl = null;
-    if (info.linkUrl && !info.linkUrl.startsWith("blob:") && !info.linkUrl.startsWith("javascript:")) {
-      targetUrl = info.linkUrl;
-    } else if (info.srcUrl && !info.srcUrl.startsWith("blob:") && !info.srcUrl.startsWith("data:")) {
-      targetUrl = info.srcUrl;
-    } else {
-      targetUrl = info.pageUrl || tab?.url;
-    }
+  if (info.menuItemId !== "savitar-download-media") return;
+  await ensureSessionHydrated();
+  const tabId = tab ? tab.id : null;
+  const pageUrl = (tab && tab.url) || info.pageUrl || "";
+  const link = Shared.isHttpUrl(info.linkUrl) ? info.linkUrl : "";
+  const src = Shared.isHttpUrl(info.srcUrl) ? info.srcUrl : "";
 
-    if (isRestrictedAdultUrl(targetUrl) || isRestrictedAdultUrl(tab?.url)) {
-      showNotification("Content Restricted", "Adult content downloads are disabled in Savitar.");
-      return;
-    }
-
-    if (targetUrl) {
-      await quickDownloadUrl(cleanMediaUrl(targetUrl));
-    }
+  if ([link, src, pageUrl, info.frameUrl].some(isRestrictedAdultUrl) || adultTabs.has(tabId)) {
+    showNotification("Content Restricted", "Adult content downloads are disabled in Savitar.");
+    return;
   }
+
+  // A link (thumbnail, playlist item) or a picture names its own target
+  if (link || info.mediaType === "image") {
+    if (link || src) await quickDownloadUrl(cleanMediaUrl(link || src), null, tabId);
+    return;
+  }
+  const embed = Shared.canonicalEmbedUrl(info.frameUrl || "");
+  if (embed) {
+    await quickDownloadUrl(embed, null, tabId);
+    return;
+  }
+  if (Shared.platformOf(pageUrl)) {
+    await quickDownloadUrl(cleanMediaUrl(pageUrl), null, tabId);
+    return;
+  }
+  // The clicked file itself, else the best stream this tab has loaded (blob: players)
+  let stream = null;
+  if (src && (info.mediaType === "video" || info.mediaType === "audio")) {
+    const known = sniffedStreamsByTab.get(tabId)?.get(cleanMediaUrl(src));
+    const type = Shared.mediaTypeFromUrl(src) || (info.mediaType === "audio" ? "audio" : "mp4");
+    stream = known || { url: cleanMediaUrl(src), type, streamType: Shared.streamTypeOf(type), mediaVerified: true };
+  } else {
+    stream = rankedStreams(tabId)[0] || null;
+  }
+  if (stream && stream.streamType === "embed") await quickDownloadUrl(stream.url, null, tabId);
+  else if (stream) await downloadStream(stream, tab, await preferredQuality());
+  else await quickDownloadUrl(cleanMediaUrl(pageUrl), null, tabId);
 });
 
-// ── Protocol Deep-Link Handler ──────────────────────────────────────────────
-async function launchSavitarProtocol(targetUrl = null, tabId = null) {
-  const cleanUrl = targetUrl ? cleanMediaUrl(targetUrl) : null;
-  const schemeUrl = cleanUrl
-    ? `savitar://download?url=${encodeURIComponent(cleanUrl)}`
-    : `savitar://open`;
+// ── Desktop App Launch ──────────────────────────────────────────────────────
+const APP_START_TIMEOUT_MS = 45000;
+const APP_NOT_STARTED = "Savitar Desktop did not start. Open it from the Start menu, then try again.";
 
-  // 1. If tabId provided or can query active tab, dispatch to content script to invoke via hidden iframe / a tag
+async function openSavitarProtocol(tabId = null) {
+  const schemeUrl = "savitar://open";
   let targetTabId = tabId;
-  if (!targetTabId) {
-    try {
-      const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (activeTab && activeTab.id) targetTabId = activeTab.id;
-    } catch (_) {}
+  if (targetTabId == null) {
+    const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
+    if (activeTab) targetTabId = activeTab.id;
   }
-
-  if (targetTabId) {
+  if (targetTabId != null) {
     try {
-      const resp = await chrome.tabs.sendMessage(targetTabId, {
-        type: "SAVITAR_LAUNCH_PROTOCOL",
-        url: schemeUrl
-      });
-      if (resp && resp.ok) return true;
+      const resp = await chrome.tabs.sendMessage(targetTabId, { type: "SAVITAR_LAUNCH_PROTOCOL", url: schemeUrl });
+      if (resp && resp.ok) return;
     } catch (_) {}
-
-    // Fallback: update active tab directly (Chromium hands off to OS without leaving current page)
     try {
+      // Chromium hands the address to Windows and leaves the page where it is
       await chrome.tabs.update(targetTabId, { url: schemeUrl });
-      return true;
+      return;
     } catch (_) {}
   }
+  const newTab = await chrome.tabs.create({ url: schemeUrl, active: false });
+  setTimeout(() => chrome.tabs.remove(newTab.id).catch(() => {}), 1500);
+}
 
-  // Fallback: create temporary tab and remove shortly
-  try {
-    const newTab = await chrome.tabs.create({ url: schemeUrl, active: false });
-    setTimeout(() => {
-      try { chrome.tabs.remove(newTab.id); } catch (_) {}
-    }, 1500);
-    return true;
-  } catch (_) {}
+/**
+ * Port of the running app, starting it first when needed. The download request is
+ * held until the app really answers, so its quality choice and headers survive.
+ */
+async function ensureAppRunning(tabId = null) {
+  let port = await findSavitarPort();
+  if (!port) {
+    // A busy app can miss one short probe. Give it more time before calling it closed.
+    await new Promise(r => setTimeout(r, 600));
+    port = await findSavitarPort(2500);
+  }
+  if (port) return { port, launched: false };
+  showNotification("🚀 Opening Savitar...", "Your download starts as soon as the app is ready.");
+  await openSavitarProtocol(tabId).catch(() => {});
+  const deadline = Date.now() + APP_START_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    await new Promise(r => setTimeout(r, 700));
+    await chrome.runtime.getPlatformInfo(); // keeps this service worker alive while it waits
+    port = await findSavitarPort();
+    if (port) return { port, launched: true };
+  }
+  showNotification("Savitar is not running", APP_NOT_STARTED);
+  return { port: null, launched: true };
+}
 
-  return false;
+async function preferredQuality() {
+  const port = await findSavitarPort();
+  if (port) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/settings`);
+      const data = res.ok ? await res.json() : null;
+      if (data && data.preferred_quality) return data.preferred_quality;
+    } catch (_) {}
+  }
+  return "1080p";
+}
+
+const EXTRACT_ATTEMPT_MS = 20000;
+const EXTRACT_ATTEMPTS = 3;
+
+/**
+ * Ask the app what a page offers. The first extraction after a start can take most of a
+ * minute; the app keeps working on it and answers a repeated request from its result.
+ * Short attempts also keep Chrome from stopping this worker over one long request.
+ */
+async function extractFromApp(port, url) {
+  for (let attempt = 1; attempt <= EXTRACT_ATTEMPTS; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), EXTRACT_ATTEMPT_MS);
+    try {
+      await chrome.runtime.getPlatformInfo();
+      const res = await fetch(`http://127.0.0.1:${port}/api/extract`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url }),
+        signal: controller.signal
+      });
+      return await res.json();
+    } catch (err) {
+      if (err.name !== "AbortError") return { ok: false, error: err.message };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return { ok: false, error: "TIMEOUT", message: "Savitar Desktop took too long to read this link. Try again." };
+}
+
+/** Pick from a real ladder: "max", "audio" or a height, falling back to the nearest below. */
+function pickFormat(formats, quality) {
+  const q = String(quality || "1080p").toLowerCase().trim();
+  if (q === "audio") {
+    const audio = formats.find(f => f.audio_only || f.tier === "audio");
+    if (audio) return audio;
+  }
+  const video = formats.filter(f => !f.audio_only && f.tier !== "audio");
+  if (!video.length) return formats[0];
+  const tallest = list => list.reduce((max, f) => ((f.height || 0) > (max.height || 0) ? f : max), list[0]);
+  if (q === "max" || q === "best" || q === "audio") {
+    return video.find(f => (f.label || "").toLowerCase().includes("max quality")) || tallest(video);
+  }
+  const target = parseInt(q, 10) || 1080;
+  const under = video.filter(f => (f.height || 0) > 0 && f.height <= target);
+  return under.length ? tallest(under) : (video.find(f => f.recommended) || video[0]);
+}
+
+/** A tab's real title. For a page without one Chrome shows the address, which is no file name. */
+function pageTitleOf(tab) {
+  const title = (tab && tab.title) || "";
+  return title && tab.url && tab.url.includes(title) ? "" : title;
+}
+
+/** A bare origin is not a valid Referer; browsers always send it with a slash. */
+function asReferer(url) {
+  return /^https?:\/\/[^/]+$/i.test(url || "") ? `${url}/` : (url || "");
+}
+
+/** Queue a detected stream. `quality` picks from its real ladder, or pass `format` directly. */
+async function downloadStream(stream, tab, quality, format = null) {
+  const chosen = format || pickFormat(Shared.formatsFor(stream), quality);
+  const adaptive = stream.streamType === "hls" || stream.streamType === "dash";
+  const pageUrl = (tab && tab.url) || stream.pageUrl || "";
+  return dispatchDownload({
+    video_url: stream.url,
+    direct_url: stream.url,
+    variant_url: adaptive && !chosen.audio_only && chosen.url !== stream.url ? chosen.url : "",
+    page_url: pageUrl,
+    cdn_referer: stream.documentUrl || stream.initiator || pageUrl,
+    format_id: chosen.format_id,
+    format_label: chosen.label,
+    format_ext: adaptive || String(chosen.format_id).startsWith("mp3:") ? "" : Shared.fileExtension(stream),
+    quality: chosen.sublabel || "",
+    title: Shared.cleanTitle(pageTitleOf(tab) || stream.tabTitle || stream.title || "") || "Web Video",
+    thumbnail: stream.poster || "",
+    platform: "web",
+    duration: stream.duration || 0,
+    total_bytes: chosen.audio_only || adaptive ? 0 : (stream.size || 0),
+    needs_merge: Boolean(chosen.needs_merge),
+    has_audio: true,
+    stream_type: stream.streamType,
+    is_drm: Boolean(stream.isDrm),
+    subtitles: stream.subtitles || []
+  }, tab ? tab.id : null);
 }
 
 // ── Quick Download Execution ────────────────────────────────────────────────
-async function quickDownloadUrl(url, preferredQuality = "1080p") {
+async function quickDownloadUrl(url, quality = null, tabId = null) {
   if (isRestrictedAdultUrl(url)) {
     showNotification("Content Restricted", "Adult content downloads are disabled in Savitar.");
     return { ok: false, error: "RESTRICTED_ADULT_CONTENT" };
   }
 
   url = cleanMediaUrl(url);
-  const port = await findSavitarPort();
-  if (!port) {
-    showNotification("🚀 Launching Savitar Desktop", "Opening Savitar to download your YouTube video...");
-    await launchSavitarProtocol(url);
-    return { ok: true, launched: true, message: "Savitar Desktop is launching..." };
-  }
+  const { port, launched } = await ensureAppRunning(tabId);
+  if (!port) return { ok: false, error: APP_NOT_STARTED };
 
-  // Sync preference with Savitar Desktop settings if available
-  let activePref = preferredQuality || "1080p";
-  try {
-    const setRes = await fetch(`http://127.0.0.1:${port}/api/settings`);
-    if (setRes.ok) {
-      const sData = await setRes.json();
-      if (sData && sData.preferred_quality) {
-        activePref = sData.preferred_quality;
-      }
-    }
-  } catch (_) {}
+  // An explicit choice wins; otherwise follow the quality saved in Savitar Desktop
+  const activePref = quality || await preferredQuality();
 
   try {
     // 1. Extract metadata
-    const extractRes = await fetch(`http://127.0.0.1:${port}/api/extract`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: url })
-    });
-    const data = await extractRes.json();
+    const data = await extractFromApp(port, url);
     if (!data.ok || !data.formats || !data.formats.length) {
       showNotification("Savitar Download", data.message || "No downloadable media stream found.");
-      return { ok: false, error: data.message };
+      return { ok: false, error: data.message || "No downloadable media stream found." };
     }
 
-    // 2. Select format matching preference (default 1080p with smart fallback, or UHD Max for photos)
+    // 2. Select format matching preference (or UHD Max for photos)
     const formats = data.formats;
     const presets = formats.filter(f => f.kind === "preset");
     const candidates = presets.length ? presets : formats;
     let chosen = null;
 
     const isPhoto = (data.media_kind === "image") || candidates.some(f => f.media_kind === "image" || (f.label && f.label.toLowerCase().includes("photo")));
-    const pq = (activePref || "1080p").toLowerCase().trim();
-
     if (isPhoto) {
       // For photos, always prioritize UHD Max Original Photo or highest resolution
       chosen = candidates.find(f => (f.label || "").toLowerCase().includes("uhd max") || (f.label || "").toLowerCase().includes("max resolution") || (f.label || "").toLowerCase().includes("original photo") || f.recommended);
       if (!chosen) chosen = candidates[0];
-    } else if (pq === "audio") {
-      chosen = candidates.find(f => f.audio_only || f.tier === "audio");
-    } else if (pq === "max") {
-      chosen = candidates.find(f => (f.label || "").toLowerCase().includes("max quality") || f.recommended);
-      if (!chosen) {
-        chosen = candidates.reduce((max, f) => ((f.height || 0) > (max.height || 0) ? f : max), candidates[0]);
-      }
     } else {
-      const targetH = parseInt(pq.replace("p", ""), 10) || 1080;
-      // 1. Try exact match (e.g. 1080p)
-      chosen = candidates.find(f => f.height === targetH && !f.audio_only);
-      // 2. Try closest under targetH (e.g. 720p if no 1080p)
-      if (!chosen) {
-        const under = candidates.filter(f => (f.height || 0) > 0 && (f.height || 0) <= targetH && !f.audio_only);
-        if (under.length) {
-          chosen = under.reduce((max, f) => ((f.height || 0) > (max.height || 0) ? f : max), under[0]);
-        }
-      }
-      // 3. Fallback to recommended or best available
-      if (!chosen) {
-        chosen = candidates.find(f => f.recommended && !f.audio_only) || candidates[0];
-      }
+      chosen = pickFormat(candidates, activePref);
     }
     if (!chosen) chosen = candidates[0];
 
@@ -648,8 +893,8 @@ async function quickDownloadUrl(url, preferredQuality = "1080p") {
     const dlData = await dlRes.json();
 
     if (dlData.ok) {
-      showNotification("⚡ Sent to Savitar!", `Queued: ${data.title.substring(0, 42)}... (${chosen.sublabel || chosen.label})`);
-      return { ok: true, task_id: dlData.task_id, title: data.title };
+      showNotification("⚡ Sent to Savitar!", `Queued: ${(data.title || "Video").substring(0, 42)} (${chosen.sublabel || chosen.label})`);
+      return { ok: true, launched, download_id: dlData.download_id, title: data.title || "" };
     } else {
       showNotification("Savitar Error", dlData.message || "Failed to start download.");
       return { ok: false, error: dlData.message };
@@ -698,96 +943,270 @@ function showNotification(title, message) {
   });
 }
 
-// ── Fast HLS Master Manifest Parser ─────────────────────────────────────────
-async function parseHlsMasterManifest(manifestUrl, referer = "") {
-  if (!manifestUrl || typeof manifestUrl !== "string") return null;
-  const tryFetch = async (ref) => {
-    try {
-      const ctrl = new AbortController();
-      const to = setTimeout(() => ctrl.abort(), 2500);
-      const headers = { "Accept": "*/*" };
-      if (ref && !ref.startsWith("blob:") && !ref.startsWith("data:")) {
-        headers["Referer"] = ref;
-      }
-      const res = await fetch(manifestUrl, { signal: ctrl.signal, headers: headers });
-      clearTimeout(to);
-      if (!res.ok) return null;
-      return await res.text();
-    } catch (_) {
-      return null;
-    }
-  };
+// ── Manifest Fetching ───────────────────────────────────────────────────────
+let nextHeaderRuleId = 1 + (Date.now() % 1000000);
 
+/**
+ * Fetch text the way the page's player would. fetch() silently drops a Referer or
+ * Origin header, so they are applied by a short-lived rule for this one request.
+ */
+async function fetchTextAsPage(url, headers) {
+  const ruleId = nextHeaderRuleId++;
+  const requestHeaders = [["Referer", asReferer(headers.Referer)], ["Origin", headers.Origin]]
+    .filter(([, value]) => value)
+    .map(([header, value]) => ({ header, operation: "set", value }));
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 6000);
   try {
-    let text = await tryFetch(referer);
-    if (!text) {
-      let originRef = "";
-      try {
-        const u = new URL(manifestUrl);
-        originRef = `${u.protocol}//${u.host}/`;
-      } catch (_) {}
-      if (originRef && originRef !== referer) {
-        text = await tryFetch(originRef);
-      }
-    }
-    if (!text || (!text.includes("#EXT-X-STREAM-INF:") && !text.includes("#EXT-X-MEDIA:"))) return null;
-
-    const lines = text.split("\n");
-    const variants = [];
-    const subtitles = [];
-    const seenHeights = new Set();
-    const seenSubs = new Set();
-
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (line.startsWith("#EXT-X-STREAM-INF:")) {
-        const resMatch = line.match(/RESOLUTION=(\d+)x(\d+)/i);
-        const bwMatch = line.match(/BANDWIDTH=(\d+)/i);
-        const nextLine = (lines[i + 1] || "").trim();
-        if (resMatch && nextLine && !nextLine.startsWith("#")) {
-          const h = parseInt(resMatch[2], 10);
-          const bw = bwMatch ? parseInt(bwMatch[1], 10) : 0;
-          let subUrl = nextLine;
-          try {
-            subUrl = new URL(nextLine, manifestUrl).href;
-          } catch (_) {}
-          if (!seenHeights.has(h)) {
-            seenHeights.add(h);
-            variants.push({
-              height: h,
-              url: subUrl,
-              bandwidth: bw
-            });
+    if (requestHeaders.length) {
+      await chrome.declarativeNetRequest.updateSessionRules({
+        removeRuleIds: [ruleId],
+        addRules: [{
+          id: ruleId,
+          action: { type: "modifyHeaders", requestHeaders },
+          condition: {
+            requestDomains: [new URL(url).hostname],
+            resourceTypes: ["xmlhttprequest"],
+            tabIds: [chrome.tabs.TAB_ID_NONE]
           }
-        }
-      } else if (line.startsWith("#EXT-X-MEDIA:") && /TYPE=SUBTITLES/i.test(line)) {
-        const nameMatch = line.match(/NAME="([^"]+)"/i) || line.match(/NAME=([^,\s]+)/i);
-        const langMatch = line.match(/LANGUAGE="([^"]+)"/i) || line.match(/LANGUAGE=([^,\s]+)/i);
-        const uriMatch = line.match(/URI="([^"]+)"/i) || line.match(/URI=([^,\s]+)/i);
-        if (uriMatch && uriMatch[1]) {
-          let subUri = uriMatch[1];
-          try {
-            subUri = new URL(subUri, manifestUrl).href;
-          } catch (_) {}
-          if (!seenSubs.has(subUri)) {
-            seenSubs.add(subUri);
-            const subName = nameMatch ? nameMatch[1] : (langMatch ? langMatch[1] : "Subtitles");
-            const subLang = langMatch ? langMatch[1] : "en";
-            subtitles.push({
-              name: subName,
-              lang: subLang,
-              url: subUri
-            });
-          }
-        }
-      }
+        }]
+      });
     }
-    return {
-      variants: variants,
-      subtitles: subtitles
-    };
+    const res = await fetch(url, { signal: ctrl.signal, credentials: "include" });
+    return res.ok ? { text: await res.text(), url: res.url || url } : null;
   } catch (_) {
     return null;
+  } finally {
+    clearTimeout(timer);
+    if (requestHeaders.length) {
+      chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] }).catch(() => {});
+    }
+  }
+}
+
+/** Read a manifest's real qualities into the stream record. False when it cannot be read. */
+async function inspectManifest(tabId, stream) {
+  if (stream.childUrls || stream.manifestBody || stream.duration) return true;
+  const captured = getCapturedHeadersForUrl(tabId, stream.url);
+  const referer = captured.Referer || stream.documentUrl || stream.initiator || "";
+  const got = await fetchTextAsPage(stream.url, { Referer: referer, Origin: captured.Origin || "" });
+  if (!got || got.text.length > MAX_MANIFEST_CHARS) return false;
+  return Boolean(recordManifest(tabId, stream.url, got.text, { baseUrl: got.url }));
+}
+
+/** A master lists bitrates but no length. One of its playlists gives it, and with it the sizes. */
+async function inspectDuration(tabId, stream) {
+  if (stream.streamType !== "hls" || stream.duration || stream.durationChecked || !(stream.variants || []).length) return;
+  stream.durationChecked = true;
+  const captured = getCapturedHeadersForUrl(tabId, stream.url);
+  const smallest = stream.variants[stream.variants.length - 1].url;
+  const got = await fetchTextAsPage(smallest, {
+    Referer: captured.Referer || stream.documentUrl || stream.initiator || "", Origin: captured.Origin || ""
+  });
+  if (!got) return;
+  const { duration, isLive } = Shared.parseHls(got.text, got.url);
+  recordSniffedStream(tabId, stream.url, stream.type, { duration: isLive ? 0 : duration, isLive });
+}
+
+function recordManifest(tabId, url, text, info = {}) {
+  const kind = text.includes("<MPD") ? "dash" : (text.includes("#EXTM3U") ? "hls" : "");
+  if (!kind) return null;
+  const { baseUrl, ...rest } = info;
+  const parsed = (kind === "dash" ? Shared.parseDash : Shared.parseHls)(text, baseUrl || url);
+  return recordSniffedStream(tabId, url, kind === "dash" ? "mpd" : "m3u8", {
+    ...rest,
+    ...parsed,
+    isDrm: parsed.isDrm || DRM_MANIFEST_RE.test(text),
+    streamType: kind,
+    inpageVerified: true,
+    manifestBody: text
+  });
+}
+
+// ── Send a Download to Savitar Desktop ──────────────────────────────────────
+/** `announce: false` when the caller shows the outcome itself, so one result is not shown twice. */
+async function dispatchDownload(requestPayload, senderTabId, { announce = true } = {}) {
+  const report = announce ? showNotification : () => {};
+  await ensureSessionHydrated();
+  if (
+    adultTabs.has(senderTabId) ||
+    isRestrictedAdultUrl(requestPayload?.video_url) ||
+    isRestrictedAdultUrl(requestPayload?.direct_url) ||
+    isRestrictedAdultUrl(requestPayload?.page_url)
+  ) {
+    report("Content Restricted", "Adult content downloads are disabled in Savitar.");
+    return { ok: false, error: "Content Restricted: Adult content downloads are disabled in Savitar." };
+  }
+
+  const payload = { ...requestPayload };
+
+  // Locate matching sniffed stream record (for stream_type, manifest_body, DRM guard, and headers)
+  let matchedStream = null;
+  const lookupUrls = [
+    cleanMediaUrl(payload.direct_url),
+    cleanMediaUrl(payload.video_url)
+  ].filter(Boolean);
+  if (senderTabId != null && sniffedStreamsByTab.has(senderTabId)) {
+    const tabStreams = sniffedStreamsByTab.get(senderTabId);
+    for (const u of lookupUrls) {
+      if (tabStreams.has(u)) {
+        matchedStream = tabStreams.get(u);
+        break;
+      }
+    }
+    // A quality playlist of a captured master: download through the master, because that is
+    // the only place a separate audio track is listed. The chosen quality travels along.
+    for (const s of tabStreams.values()) {
+      if (s.childUrls && s.childUrls.some(c => lookupUrls.includes(cleanMediaUrl(c)))) {
+        payload.variant_url = payload.variant_url || payload.direct_url || payload.video_url;
+        payload.video_url = payload.direct_url = s.url;
+        payload.stream_type = s.streamType;
+        matchedStream = s;
+        break;
+      }
+    }
+  }
+
+  // Strict DRM boundary: inform user cleanly instead of dispatching broken encrypted streams
+  if (payload.is_drm || (matchedStream && matchedStream.isDrm)) {
+    report("🔒 DRM-Protected Video", "This video uses DRM protection (Widevine/PlayReady/FairPlay) and cannot be downloaded.");
+    return { ok: false, error: "DRM_PROTECTED" };
+  }
+
+  // Opportunistic background sync: ensure Savitar desktop has latest browser cookies
+  syncBrowserCookiesToSavitar().catch(() => {});
+
+  // Strip blob: URLs completely from backend payload
+  if (payload.direct_url && payload.direct_url.startsWith("blob:")) {
+    delete payload.direct_url;
+  }
+  if (payload.video_url && payload.video_url.startsWith("blob:")) {
+    if (payload.direct_url && !payload.direct_url.startsWith("blob:")) {
+      payload.video_url = payload.direct_url;
+    } else {
+      payload.video_url = payload.page_url || "";
+    }
+  }
+
+  // Determine stream_type (supports disguised .jpg/.png/extensionless HLS streams)
+  const targetCandidateUrl = payload.direct_url || payload.video_url || "";
+  if (!payload.stream_type) {
+    if (matchedStream && matchedStream.streamType) {
+      payload.stream_type = matchedStream.streamType;
+    } else if (/\.m3u8(\?.*)?$/i.test(targetCandidateUrl) || targetCandidateUrl.toLowerCase().includes("/m3u8")) {
+      payload.stream_type = "hls";
+    } else if (/\.mpd(\?.*)?$/i.test(targetCandidateUrl)) {
+      payload.stream_type = "dash";
+    } else if (Shared.platformOf(payload.video_url)) {
+      payload.stream_type = ""; // a platform page: the desktop app resolves the media itself
+    } else {
+      payload.stream_type = "direct";
+    }
+  }
+
+  // If direct_url is an HTTP/HTTPS media stream and video_url is a generic webpage (NOT a supported social platform),
+  // point video_url to the media stream and preserve the webpage as page_url / referer
+  if (payload.direct_url && (payload.direct_url.startsWith("http://") || payload.direct_url.startsWith("https://"))) {
+    const isStream = (
+      payload.stream_type === "hls" ||
+      payload.stream_type === "dash" ||
+      /\.(m3u8|mpd|mp4|webm|m4v)(\?.*)?$/i.test(payload.direct_url) ||
+      payload.direct_url.includes("/m3u8")
+    );
+    const isWebpage = payload.video_url &&
+      payload.video_url !== payload.direct_url &&
+      !/\.(m3u8|mpd|mp4|webm|m4v)(\?.*)?$/i.test(payload.video_url) &&
+      !payload.video_url.includes("/m3u8");
+    const isKnownPlat = Boolean(Shared.platformOf(payload.video_url));
+    if (isStream && isWebpage && !isKnownPlat) {
+      payload.page_url = payload.page_url || payload.video_url;
+      payload.video_url = payload.direct_url;
+    }
+  }
+
+  // Prioritize exact embed/iframe referer or initiator for CDN access
+  if (!payload.cdn_referer) {
+    payload.cdn_referer = payload.initiator || payload.documentUrl || payload.iframe_url || (matchedStream && matchedStream.initiator) || payload.page_url || "";
+  }
+  payload.cdn_referer = asReferer(payload.cdn_referer);
+
+  // Attach exact captured browser headers + domain cookies for Savitar Desktop's Universal Stream Engine
+  const finalStreamUrl = payload.video_url || payload.direct_url || "";
+  const isYtTarget = Shared.platformOf(finalStreamUrl) === "youtube";
+  if (finalStreamUrl && !isYtTarget) {
+    const captured = getCapturedHeadersForUrl(senderTabId, finalStreamUrl, matchedStream ? matchedStream.url : "");
+    const mergedHeaders = { ...captured };
+    if (payload.request_headers && typeof payload.request_headers === "object") {
+      Object.assign(mergedHeaders, payload.request_headers);
+    }
+    if (!mergedHeaders.Referer && payload.cdn_referer && payload.cdn_referer.startsWith("http")) {
+      mergedHeaders.Referer = payload.cdn_referer;
+    }
+    if (!mergedHeaders["User-Agent"] && typeof navigator !== "undefined" && navigator.userAgent) {
+      mergedHeaders["User-Agent"] = navigator.userAgent;
+    }
+    if (!mergedHeaders.Cookie && chrome.cookies && chrome.cookies.getAll) {
+      try {
+        const domCookies = await chrome.cookies.getAll({ url: finalStreamUrl });
+        if (Array.isArray(domCookies) && domCookies.length > 0) {
+          mergedHeaders.Cookie = domCookies.map(c => `${c.name}=${c.value}`).join("; ");
+        }
+      } catch (_) {}
+    }
+    if (Object.keys(mergedHeaders).length > 0) {
+      payload.request_headers = mergedHeaders;
+    }
+  }
+
+  // Attach the captured playlist: saves a round trip and survives one-time tokens. Only a
+  // playlist that is whole may stand in for the real one.
+  if (!payload.manifest_body && matchedStream && matchedStream.manifestBody
+      && cleanMediaUrl(finalStreamUrl) === cleanMediaUrl(matchedStream.url)
+      && /#EXT-X-STREAM-INF|#EXT-X-ENDLIST/.test(matchedStream.manifestBody)) {
+    payload.manifest_body = matchedStream.manifestBody;
+  }
+
+  // Remove internal extension-only flag before sending to backend
+  delete payload.is_drm;
+
+  // Normalize format_id for generic/manifest streams so yt-dlp receives a valid selector
+  if (["hls_stream", "dash_stream", "direct_stream", "hls_best", "preset"].includes(payload.format_id)) {
+    payload.format_id = "best";
+  }
+
+  // Sanitize duration and total_bytes: ensure rounded positive integers or 0
+  if (payload.duration != null) {
+    const d = Number(payload.duration);
+    payload.duration = (Number.isFinite(d) && d > 0) ? Math.round(d) : 0;
+  }
+  if (payload.total_bytes != null) {
+    const b = Number(payload.total_bytes);
+    payload.total_bytes = (Number.isFinite(b) && b > 0) ? Math.round(b) : 0;
+  }
+
+  const { port, launched } = await ensureAppRunning(senderTabId ?? null);
+  if (!port) return { ok: false, error: APP_NOT_STARTED };
+
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/api/download`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+    if (res.ok && data.ok) {
+      report("⚡ Sent to Savitar!", `Queued: ${(payload.title || "Video").substring(0, 40)}`);
+      return { ...data, launched };
+    } else {
+      const errMsg = data.message || data.error || (data.detail ? JSON.stringify(data.detail) : `HTTP ${res.status}`);
+      report("❌ Savitar Error", errMsg);
+      return { ok: false, error: errMsg };
+    }
+  } catch (fetchErr) {
+    console.warn("[Savitar] Download request failed:", fetchErr.message);
+    const error = "Could not connect to Savitar Desktop. Try again.";
+    report("❌ Savitar Error", error);
+    return { ok: false, error };
   }
 }
 
@@ -804,28 +1223,108 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       }
 
       case "CHECK_RESTRICTED": {
-        const restricted = isRestrictedAdultUrl(request.url);
-        return { ok: true, restricted: restricted };
+        await ensureSessionHydrated();
+        return { ok: true, restricted: isRestrictedAdultUrl(request.url) || adultTabs.has(request.tabId) };
+      }
+
+      case "REPORT_ADULT_PAGE": {
+        await ensureSessionHydrated();
+        if (sender.tab) {
+          forgetTab(sender.tab.id);
+          adultTabs.add(sender.tab.id);
+          schedulePersistSession();
+        }
+        return { ok: true };
       }
 
       case "GET_SNIFFED_STREAMS": {
+        // Best first; playlist pieces and anything undownloadable are already removed
+        await ensureSessionHydrated();
         const tabId = (sender && sender.tab) ? sender.tab.id : request.tabId;
-        const streams = (tabId && sniffedStreamsByTab.has(tabId))
-          ? Array.from(sniffedStreamsByTab.get(tabId).values())
-          : [];
-        return { ok: true, streams: streams };
+        return { ok: true, streams: rankedStreams(tabId).map(toPublicStreamMeta) };
       }
 
-      case "PARSE_HLS_MANIFEST": {
-        const ref = request.referer || (sender && sender.tab ? sender.tab.url : "");
-        const parsed = await parseHlsMasterManifest(request.url, ref);
-        const variants = (parsed && parsed.variants) ? parsed.variants : [];
-        const subtitles = (parsed && parsed.subtitles) ? parsed.subtitles : [];
+      case "GET_TAB_MEDIA": {
+        // Popup: every video of the tab with its real qualities
+        await ensureSessionHydrated();
+        const streams = rankedStreams(request.tabId);
+        await Promise.all(streams.slice(0, 8)
+          .filter(s => s.streamType === "hls" || s.streamType === "dash")
+          .map(s => inspectManifest(request.tabId, s).then(() => inspectDuration(request.tabId, s))));
         return {
-          ok: Boolean(variants.length > 0 || subtitles.length > 0),
-          variants: variants,
-          subtitles: subtitles
+          ok: true,
+          media: rankedStreams(request.tabId).map(s => ({ ...toPublicStreamMeta(s), formats: Shared.formatsFor(s) }))
         };
+      }
+
+      case "DOWNLOAD_TAB_MEDIA": {
+        await ensureSessionHydrated();
+        const stream = sniffedStreamsByTab.get(request.tabId)?.get(request.url);
+        if (!stream) return { ok: false, error: "This video is no longer on the page. Play it again and retry." };
+        const tab = await chrome.tabs.get(request.tabId).catch(() => null);
+        const format = Shared.formatsFor(stream)[request.formatIndex] || null;
+        return await downloadStream(stream, tab, "max", format);
+      }
+
+      case "REPORT_MEDIA": {
+        // A <video> element or player iframe described by a content script
+        await ensureSessionHydrated();
+        const p = request.payload || {};
+        if (!sender.tab || isRestrictedAdultUrl(sender.tab.url) || isRestrictedAdultUrl(sender.url)) return { ok: false };
+        const tabId = sender.tab.id;
+        const info = {
+          height: p.height, duration: p.duration, playing: p.playing,
+          poster: Shared.isHttpUrl(p.poster) ? p.poster : "",
+          subtitles: Array.isArray(p.subtitles) ? p.subtitles : [],
+          documentUrl: sender.url || "", pageUrl: sender.tab.url || "", frameId: sender.frameId,
+          title: String(p.title || "").slice(0, 300), tabTitle: pageTitleOf(sender.tab)
+        };
+        if (p.embedUrl) {
+          const embed = Shared.platformOf(p.embedUrl) ? p.embedUrl : "";
+          return { ok: Boolean(embed && recordSniffedStream(tabId, embed, "embed", { ...info, streamType: "embed" })) };
+        }
+        if (Shared.isHttpUrl(p.url)) {
+          const seen = sniffedStreamsByTab.get(tabId)?.get(cleanMediaUrl(p.url));
+          const type = Shared.mediaTypeFromUrl(p.url) || (seen && seen.type) || "mp4";
+          return { ok: Boolean(recordSniffedStream(tabId, p.url, type, { ...info, mediaVerified: !p.guessed })) };
+        }
+        // blob: player: the description belongs to the playlist loaded by the same frame
+        const owner = rankedStreams(tabId).find(s =>
+          s.streamType !== "direct" && s.streamType !== "embed" && (s.frameId == null || s.frameId === sender.frameId));
+        if (owner) recordSniffedStream(tabId, owner.url, owner.type, info);
+        return { ok: Boolean(owner) };
+      }
+
+      case "REPORT_INPAGE_MANIFEST": {
+        await ensureSessionHydrated();
+        const tabId = (sender && sender.tab) ? sender.tab.id : request.tabId;
+        const p = request.payload || {};
+        if (tabId == null || tabId < 0 || !p.url || !p.manifestText || p.manifestText.length > MAX_MANIFEST_CHARS) {
+          return { ok: false, error: "Invalid manifest report" };
+        }
+        const tabUrl = (sender && sender.tab && sender.tab.url) || "";
+        if (isRestrictedAdultUrl(p.url) || isRestrictedAdultUrl(p.pageUrl) || isRestrictedAdultUrl(tabUrl)) {
+          return { ok: false, error: "RESTRICTED_ADULT_CONTENT" };
+        }
+        const meta = recordManifest(tabId, p.url, String(p.manifestText), {
+          initiator: p.pageUrl || tabUrl,
+          documentUrl: p.pageUrl || "",
+          frameId: sender.frameId,
+          pageUrl: p.pageUrl || tabUrl,
+          tabTitle: pageTitleOf(sender && sender.tab) || p.title || ""
+        });
+        return { ok: Boolean(meta) };
+      }
+
+      case "INSPECT_STREAM": {
+        // Read a playlist the page-side detector could not see (e.g. loaded in a worker)
+        await ensureSessionHydrated();
+        const tabId = (sender && sender.tab) ? sender.tab.id : request.tabId;
+        const stream = sniffedStreamsByTab.get(tabId)?.get(cleanMediaUrl(request.url));
+        if (!stream) return { ok: false };
+        await inspectManifest(tabId, stream);
+        await inspectDuration(tabId, stream);
+        return { ok: true, stream: toPublicStreamMeta(stream) };
       }
 
       case "EXTRACT_URL": {
@@ -837,126 +1336,28 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         if (cached) return { ...cached, cached: true };
 
         const port = await findSavitarPort();
-        if (!port) return { ok: false, error: "Savitar Desktop is offline. Please launch the app." };
+        if (!port) return { ok: false, offline: true, error: "Savitar Desktop is not running." };
 
-        const isKnown = /youtube\.com|youtu\.be|instagram\.com|tiktok\.com|twitter\.com|x\.com|facebook\.com|reddit\.com|vimeo\.com|twitch\.tv|dailymotion\.com|bilibili\.com|rumble\.com|threads\.net|pinterest\.com|kick\.com/i.test(request.url);
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), isKnown ? 12000 : 4500);
-
-        try {
-          const res = await fetch(`http://127.0.0.1:${port}/api/extract`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ url: request.url }),
-            signal: controller.signal
-          });
-          clearTimeout(timeoutId);
-          const data = await res.json();
-          if (data && data.ok) {
-            setCachedFormats(request.url, data);
-          }
-          return data;
-        } catch (fetchErr) {
-          clearTimeout(timeoutId);
-          return { ok: false, error: fetchErr.name === "AbortError" ? "TIMEOUT" : fetchErr.message };
-        }
+        const data = await extractFromApp(port, request.url);
+        if (data && data.ok) setCachedFormats(request.url, data);
+        return data;
       }
 
       case "DISPATCH_DOWNLOAD": {
-        if (
-          isRestrictedAdultUrl(request.payload?.video_url) ||
-          isRestrictedAdultUrl(request.payload?.direct_url) ||
-          isRestrictedAdultUrl(request.payload?.page_url)
-        ) {
-          showNotification("Content Restricted", "Adult content downloads are disabled in Savitar.");
-          return { ok: false, error: "Content Restricted: Adult content downloads are disabled in Savitar." };
-        }
-
-        const payload = { ...request.payload };
-
-        // Opportunistic background sync: ensure Savitar desktop has latest browser cookies
-        syncBrowserCookiesToSavitar().catch(() => {});
-
-        // Strip blob: URLs completely from backend payload
-        if (payload.direct_url && payload.direct_url.startsWith("blob:")) {
-          delete payload.direct_url;
-        }
-        if (payload.video_url && payload.video_url.startsWith("blob:")) {
-          if (payload.direct_url && !payload.direct_url.startsWith("blob:")) {
-            payload.video_url = payload.direct_url;
-          } else {
-            payload.video_url = payload.page_url || "";
-          }
-        }
-
-        // If direct_url is an HTTP/HTTPS media stream and video_url is a generic webpage (NOT a supported social platform),
-        // point video_url to the media stream and preserve the webpage as page_url / referer
-        if (payload.direct_url && (payload.direct_url.startsWith("http://") || payload.direct_url.startsWith("https://"))) {
-          const isStream = /\.(m3u8|mpd|mp4|webm|m4v)(\?.*)?$/i.test(payload.direct_url) || payload.direct_url.includes("/m3u8");
-          const isWebpage = payload.video_url && !/\.(m3u8|mpd|mp4|webm|m4v)(\?.*)?$/i.test(payload.video_url) && !payload.video_url.includes("/m3u8");
-          const isKnownPlat = /youtube\.com|youtu\.be|instagram\.com|twitter\.com|x\.com|facebook\.com|reddit\.com|tiktok\.com/i.test(payload.video_url || "");
-          if (isStream && isWebpage && !isKnownPlat) {
-            payload.page_url = payload.page_url || payload.video_url;
-            payload.video_url = payload.direct_url;
-          }
-        }
-
-        // Prioritize exact embed/iframe referer or initiator for CDN access
-        if (!payload.cdn_referer) {
-          payload.cdn_referer = payload.initiator || payload.documentUrl || payload.iframe_url || payload.page_url || "";
-        }
-
-        // Normalize format_id for generic/manifest streams so yt-dlp receives a valid selector
-        if (["hls_stream", "dash_stream", "direct_stream", "hls_best", "preset"].includes(payload.format_id)) {
-          payload.format_id = "best";
-        }
-
-        // Sanitize duration and total_bytes: ensure rounded positive integers or 0
-        if (payload.duration != null) {
-          const d = Number(payload.duration);
-          payload.duration = (Number.isFinite(d) && d > 0) ? Math.round(d) : 0;
-        }
-        if (payload.total_bytes != null) {
-          const b = Number(payload.total_bytes);
-          payload.total_bytes = (Number.isFinite(b) && b > 0) ? Math.round(b) : 0;
-        }
-
-        const port = await findSavitarPort();
-        if (!port) {
-          showNotification("🚀 Launching Savitar Desktop", "Opening Savitar to download your YouTube video...");
-          const launchTarget = payload.video_url || payload.page_url;
-          await launchSavitarProtocol(launchTarget);
-          return { ok: true, launched: true, message: "Savitar Desktop is launching..." };
-        }
-
-        try {
-          const res = await fetch(`http://127.0.0.1:${port}/api/download`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(payload)
-          });
-          const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
-          if (res.ok && data.ok) {
-            showNotification("⚡ Sent to Savitar!", `Queued: ${(payload.title || "Video").substring(0, 40)}...`);
-            return data;
-          } else {
-            const errMsg = data.message || data.error || (data.detail ? JSON.stringify(data.detail) : `HTTP ${res.status}`);
-            showNotification("❌ Savitar Error", errMsg);
-            return { ok: false, error: errMsg };
-          }
-        } catch (fetchErr) {
-          showNotification("❌ Savitar Error", "Failed to connect to Savitar Desktop backend.");
-          return { ok: false, error: fetchErr.message };
-        }
+        const fromPage = Boolean(sender && sender.tab);
+        return await dispatchDownload(request.payload, fromPage ? sender.tab.id : request.tabId, { announce: !fromPage });
       }
 
       case "QUICK_DOWNLOAD": {
-        return await quickDownloadUrl(request.url, request.quality);
+        await ensureSessionHydrated();
+        const tabId = (sender && sender.tab) ? sender.tab.id : (request.tabId ?? null);
+        if (adultTabs.has(tabId)) return { ok: false, error: "RESTRICTED_ADULT_CONTENT" };
+        return await quickDownloadUrl(request.url, request.quality || null, tabId);
       }
 
       case "LAUNCH_SAVITAR_APP": {
-        const launched = await launchSavitarProtocol(request.url || null);
-        return { ok: true, launched: launched, message: "Savitar Desktop is launching..." };
+        const { port } = await ensureAppRunning(request.tabId ?? null);
+        return port ? { ok: true, port } : { ok: false, error: APP_NOT_STARTED };
       }
 
       default:

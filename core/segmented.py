@@ -9,6 +9,7 @@ and cooperative Token Bucket speed limiting.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import os
@@ -97,6 +98,12 @@ class DownloadMetadata:
         except Exception as e:
             logger.debug(f"Failed to load metadata from {meta_path}: {e}")
             return None
+
+
+@functools.lru_cache(maxsize=1)
+def _tls_context():
+    """Certificate checks as httpx sets them up, loaded once: it takes a second or more each time."""
+    return httpx.create_ssl_context()
 
 
 class SegmentedDownloader:
@@ -465,7 +472,8 @@ class SegmentedDownloader:
         self._last_downloaded_bytes = 0
 
         limits = httpx.Limits(max_keepalive_connections=32, max_connections=64)
-        async with httpx.AsyncClient(follow_redirects=True, timeout=30.0, limits=limits, verify=True) as client:
+        tls = await asyncio.to_thread(_tls_context)
+        async with httpx.AsyncClient(follow_redirects=True, timeout=30.0, limits=limits, verify=tls) as client:
             # Step 1: Probe server for range support
             supports_range, total_bytes, etag, last_modified = await self.probe(client)
             self.supports_range = supports_range
@@ -482,6 +490,7 @@ class SegmentedDownloader:
                 metadata
                 and self.supports_range
                 and metadata.total_bytes == self.total_bytes
+                and (not metadata.etag or not self.etag or metadata.etag == self.etag)
                 and os.path.isfile(self.part_path)
             ):
                 # Verify metadata consistency
@@ -510,7 +519,7 @@ class SegmentedDownloader:
                     segments = []
 
             # Step 4: Open/pre-allocate destination file
-            file_mode = "r+b" if os.path.isfile(self.part_path) else "w+b"
+            file_mode = "r+b" if resumed else "w+b"  # never write over the rest of an older part
             self._file_handle = open(self.part_path, file_mode)
 
             try:
@@ -542,11 +551,8 @@ class SegmentedDownloader:
                     results = await asyncio.gather(*tasks, return_exceptions=True)
                     all_success = all(r is True for r in results)
 
-                    if self.is_cancelled():
-                        self._cleanup()
-                        return False
-
-                    if self.is_paused():
+                    # Cancel keeps the part as well: Retry continues from it, Remove deletes it
+                    if self.is_cancelled() or self.is_paused():
                         meta.segments = list(segments)
                         meta.save(self.meta_path)
                         return False
@@ -563,11 +569,7 @@ class SegmentedDownloader:
 
                 success = await self._download_single_stream(client, resume_offset=resume_offset)
 
-                if self.is_cancelled():
-                    self._cleanup()
-                    return False
-
-                if self.is_paused():
+                if self.is_cancelled() or self.is_paused():
                     return False
 
                 if success:
@@ -641,18 +643,3 @@ class SegmentedDownloader:
                     os.rmdir(self.temp_dir)
             except OSError:
                 pass
-
-    def _cleanup(self) -> None:
-        """Remove .part and metadata files on explicit user cancellation."""
-        with self._file_lock:
-            if self._file_handle and not self._file_handle.closed:
-                self._file_handle.close()
-                self._file_handle = None
-
-        for path in (self.part_path, self.meta_path):
-            if os.path.isfile(path):
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
-        self._remove_empty_temp_dir()

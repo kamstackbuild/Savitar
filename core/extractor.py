@@ -1347,6 +1347,7 @@ def cancel_extraction(extract_id: str | None = None) -> bool:
                             ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                             capture_output=True,
                             timeout=2,
+                            creationflags=subprocess.CREATE_NO_WINDOW,
                         )
                     except Exception:
                         pass

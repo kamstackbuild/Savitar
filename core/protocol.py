@@ -115,7 +115,9 @@ def parse_protocol_argument(raw_arg: str) -> dict | None:
         # Format: savitar://download?url=https%3A%2F%2Fwww.youtube.com...
         qs = parse_qs(parsed.query)
         if "url" in qs and qs["url"]:
-            target_url = unquote(qs["url"][0]).strip()
+            # parse_qs has already decoded the value once; decoding again would turn
+            # %2B / %2F inside signed CDN links into different characters.
+            target_url = qs["url"][0].strip()
             return {"action": "download", "url": target_url}
 
         # Format: savitar://download/https://... or savitar://https://...

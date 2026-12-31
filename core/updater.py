@@ -99,6 +99,10 @@ def _download(url: str, dest: str) -> None:
     req = urllib.request.Request(url, headers=_UA)
     with urllib.request.urlopen(req, timeout=180) as res, open(dest, "wb") as fh:
         shutil.copyfileobj(res, fh, 1024 * 256)
+        expected = int(res.headers.get("Content-Length") or 0)
+        # A dropped connection ends the copy without an error; never install half a program
+        if expected and fh.tell() != expected:
+            raise OSError(f"Incomplete download: {fh.tell()} of {expected} bytes")
 
 
 # ── install helpers ───────────────────────────────────────────────────────────
@@ -307,6 +311,9 @@ async def update_ytdlp(progress_callback: ProgressCB = None) -> dict:
                     pass
                 return {"ok": True, "message": f"yt-dlp {new}",
                         "old_version": old, "new_version": new}
+            # The new copy does not start: drop it so the bundled engine is used again
+            (bin_dir() / f"yt-dlp{EXE}").unlink(missing_ok=True)
+            clear_tool_cache("yt-dlp")
         except Exception as exc:
             _note(progress_callback, f"Binary update failed: {exc}")
 

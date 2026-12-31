@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import shutil
+import uuid
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -106,14 +108,11 @@ async def convert_file(
         out_dir = Path(output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
 
-    out_filename = f"{src.stem}.{target_ext}"
-    out_path = out_dir / out_filename
-
-    # Avoid collision if source is the exact same file
-    if out_path.resolve() == src.resolve():
-        out_path = out_dir / f"{src.stem}_converted.{target_ext}"
-
-    cmd = build_ffmpeg_args(str(src), target_ext, str(out_path))
+    # Converted out of sight, so the folder only ever gets the whole file
+    from .downloader import _cleanup_savitar_temp_if_empty, download_temp_dir
+    work_dir = download_temp_dir(f"convert-{uuid.uuid4().hex}", output_dir=str(out_dir))
+    unfinished = os.path.join(work_dir, f"output.{target_ext}")
+    cmd = build_ffmpeg_args(str(src), target_ext, unfinished)
 
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -124,7 +123,13 @@ async def convert_file(
         )
         _, stderr = await proc.communicate()
 
-        if proc.returncode == 0 and out_path.is_file():
+        if proc.returncode == 0 and os.path.isfile(unfinished):
+            out_path = out_dir / f"{src.stem}.{target_ext}"
+            number = 0
+            while out_path.exists():  # never replace a file that is already there
+                number += 1
+                out_path = out_dir / f"{src.stem} ({number}).{target_ext}"
+            shutil.move(unfinished, out_path)
             size = out_path.stat().st_size
             return {
                 "ok": True,
@@ -139,3 +144,6 @@ async def convert_file(
             return {"ok": False, "message": f"FFmpeg error: {err_msg}"}
     except Exception as exc:
         return {"ok": False, "message": str(exc)}
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        _cleanup_savitar_temp_if_empty(str(out_dir))

@@ -18,7 +18,7 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, FileResponse, StreamingResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import httpx
 
 from core.binaries import resource_root, resource_path
@@ -39,7 +39,7 @@ from core.errors import ErrorCode, ExtractError
 from core.platforms import public_platforms, platform_folder_name
 from core.downloader import DownloadManager, DownloadTask, _guess_output
 from core.cookies import detect_installed_browsers
-from core.reveal import reveal as reveal_in_file_manager
+from core.reveal import in_temp_store, reveal as reveal_in_file_manager
 from core.updater import (
     check_and_update,
     engine_status,
@@ -52,18 +52,8 @@ from core.updater import (
 )
 from core.app_updater import check_app_update, APP_VERSION
 import webbrowser
+from core.adult_filter import is_adult_url
 from core.settings import AppSettings
-
-# Adult Content Safety Filter
-RESTRICTED_ADULT_DOMAINS = [
-    "pornhub.com", "xvideos.com", "xnxx.com", "spankbang.com", "redtube.com",
-    "youporn.com", "xhamster.com", "chaturbate.com", "onlyfans.com", "stripchat.com",
-    "cam4.com", "bongacams.com", "livejasmin.com", "tubegalore.com", "eporner.com",
-    "beeg.com", "motherless.com", "heavy-r.com", "hqporner.com", "daftsex.com",
-    "txxx.com", "nuvid.com", "empflix.com", "brazzers.com", "bangbros.com",
-    "naughtyamerica.com", "realitykings.com", "tnaflix.com", "tube8.com", "sunporno.com",
-    "rule34video.com", "porntrex.com", "pornhat.com", "thumbzilla.com"
-]
 
 _ALLOWED_ORIGIN_RE = re.compile(
     r"^(?:(?:chrome|moz|edge)-extension://[a-zA-Z0-9._-]+|https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?)$",
@@ -131,29 +121,8 @@ def _is_safe_public_http_url(raw_url: str) -> bool:
         pass
     return True
 
-RESTRICTED_KEYWORDS = [
-    "pornhub", "xvideos", "xnxx", "xhamster", "spankbang", "redtube", "youporn",
-    "eporner", "brazzers", "hentai", "nude", "porn", "xxx", "erotic"
-]
-
 def is_restricted_adult_url(raw_url: str) -> bool:
-    if not raw_url:
-        return False
-    try:
-        from urllib.parse import urlparse
-        clean = raw_url.strip()
-        parsed = urlparse(clean)
-        host = (parsed.hostname or "").lower()
-        if not host:
-            clean_lower = clean.lower()
-            return any(k in clean_lower for k in RESTRICTED_KEYWORDS)
-        if any(host == d or host.endswith("." + d) for d in RESTRICTED_ADULT_DOMAINS):
-            return True
-        if any(k in host for k in ("porn", "xvideos", "xnxx", "xhamster", "spankbang")):
-            return True
-        return False
-    except Exception:
-        return False
+    return is_adult_url(raw_url)
 
 class ExtractRequest(BaseModel):
     url: str
@@ -192,7 +161,11 @@ class DownloadRequest(BaseModel):
     format_ext: str = ''
     page_url: str = ''
     cdn_referer: str = ''
-    subtitles: list[dict] = []
+    subtitles: list[dict] = Field(default_factory=list)
+    request_headers: dict[str, str] = Field(default_factory=dict)
+    stream_type: str = ''
+    manifest_body: str = ''
+    variant_url: str = ''
 
 class PlaylistExtractRequest(BaseModel):
     url: str
@@ -257,6 +230,8 @@ async def lifespan(app: FastAPI):
             import yt_dlp  # noqa: F401
         except Exception:
             pass
+        from core.segmented import _tls_context
+        _tls_context()
 
     app.state.proxy_http_client = httpx.AsyncClient(
         timeout=8.0,
@@ -311,6 +286,16 @@ def create_app() -> FastAPI:
             )
         origin = request.headers.get("origin", "").strip()
         if origin and not _ALLOWED_ORIGIN_RE.match(origin):
+            return JSONResponse(
+                status_code=403,
+                content={"ok": False, "message": "Access forbidden: untrusted request origin."}
+            )
+        # These open a window or read the clipboard. A plain link or image on a web page sends
+        # no Origin header, so ask the browser where the request came from.
+        if (
+            request.url.path.startswith(("/api/dialog/", "/api/clipboard"))
+            and request.headers.get("sec-fetch-site", "").lower() == "cross-site"
+        ):
             return JSONResponse(
                 status_code=403,
                 content={"ok": False, "message": "Access forbidden: untrusted request origin."}
@@ -643,6 +628,15 @@ def create_app() -> FastAPI:
 
     @app.post("/api/playlist/download")
     async def start_playlist_download(req: PlaylistDownloadRequest):
+        if any(is_restricted_adult_url(item.video_url) for item in req.items):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "ok": False,
+                    "code": "RESTRICTED_CONTENT",
+                    "message": "Content Restricted: Adult content downloads are disabled in Savitar.",
+                }
+            )
         settings = app.state.settings
         dm: DownloadManager = app.state.download_manager
         try:
@@ -763,6 +757,10 @@ def create_app() -> FastAPI:
                 cdn_referer=req.cdn_referer or req.page_url or '',
                 page_url=req.page_url or '',
                 subtitles=req.subtitles or [],
+                request_headers=req.request_headers or {},
+                stream_type=req.stream_type or '',
+                manifest_body=req.manifest_body or '',
+                variant_url=req.variant_url or '',
             )
             return {"ok": True, "download_id": download_id}
         except Exception as e:
@@ -786,6 +784,7 @@ def create_app() -> FastAPI:
         dm: DownloadManager = app.state.download_manager
 
         async def event_generator():
+            last_sent, idle_since = "", 0.0
             try:
                 while True:
                     if await request.is_disconnected():
@@ -793,7 +792,13 @@ def create_app() -> FastAPI:
                     tasks = dm.list_tasks()
                     payload = [t.to_dict() if hasattr(t, "to_dict") else t.__dict__.copy() for t in tasks]
                     data_str = json.dumps({"downloads": payload}, ensure_ascii=False)
-                    yield f"data: {data_str}\n\n"
+                    now = time.monotonic()
+                    if data_str != last_sent:
+                        last_sent, idle_since = data_str, now
+                        yield f"data: {data_str}\n\n"
+                    elif now - idle_since > 15:
+                        idle_since = now
+                        yield ": still here\n\n"
 
                     has_active = any(
                         getattr(t, "status", "") in ("pending", "downloading", "merging", "preparing", "retrying")
@@ -933,7 +938,7 @@ def create_app() -> FastAPI:
         fallback_dir = download_dir
         if file_path:
             parent = os.path.dirname(file_path)
-            if parent and os.path.isdir(parent) and "temp_downloads" not in parent.lower():
+            if parent and os.path.isdir(parent) and not in_temp_store(parent):
                 fallback_dir = parent
                 if not os.path.isfile(file_path):
                     found = _guess_output(parent, file_path)
@@ -978,12 +983,12 @@ def create_app() -> FastAPI:
                     target_dir = file_path
                 else:
                     parent = os.path.dirname(file_path)
-                    if parent and os.path.isdir(parent) and "temp_downloads" not in parent.lower():
+                    if parent and os.path.isdir(parent) and not in_temp_store(parent):
                         target_dir = parent
             if not target_dir:
                 target_dir = app.state.settings.download_folder
 
-        if file_path and "temp_downloads" in file_path.lower():
+        if file_path and in_temp_store(file_path):
             file_path = ""
 
         if not os.path.isdir(target_dir):
@@ -1156,7 +1161,7 @@ def create_app() -> FastAPI:
         res = await convert_file(
             source_path=req.source_path,
             target_format=clean_fmt,
-            output_dir=req.output_dir or None,
+            output_dir=req.output_dir or os.path.join(app.state.settings.download_folder, "Savitar", "Converted"),
         )
         return res
 
@@ -1177,6 +1182,16 @@ def create_app() -> FastAPI:
     async def update_settings(req: Request):
         data = await req.json()
         settings: AppSettings = app.state.settings
+        if "download_folder" in data:
+            # A blank or relative folder would send downloads into the app's own data folder
+            folder = str(data["download_folder"] or "").strip()
+            try:
+                if not os.path.isabs(folder):
+                    raise OSError("choose a full folder path, for example D:\\Videos")
+                os.makedirs(folder, exist_ok=True)
+            except OSError as exc:
+                return {"ok": False, "message": f"This download folder cannot be used: {exc}"}
+            data["download_folder"] = folder
         _STR_FIELDS = {"download_folder", "cookies_browser", "cookies_file", "last_ytdlp_version", "preferred_quality"}
         _INT_FIELDS = {"window_width", "window_height"}
         _BOOL_FIELDS = {"quick_download_shortcut", "start_with_windows"}
@@ -1191,10 +1206,12 @@ def create_app() -> FastAPI:
                 setattr(settings, k, bool(v))
         if "start_with_windows" in data:
             try:
-                from core.autostart import set_autostart
+                from core.autostart import is_autostart_enabled, set_autostart
                 val = bool(data["start_with_windows"])
                 settings.start_with_windows = val
-                set_autostart(val)
+                # The page sends every setting on each save; touch Windows only on a real change
+                if val != is_autostart_enabled():
+                    set_autostart(val)
             except Exception as exc:
                 logging.warning(f"Error updating autostart: {exc}")
         if "speed_limit_kbps" in data:

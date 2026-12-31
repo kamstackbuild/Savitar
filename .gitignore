@@ -61,18 +61,10 @@ settings.json
 downloads_history.json
 update_state.json
 
-# Test, IDE, AI tool configs & OS
+# Test, IDE & OS
 .pytest_cache/
 .vscode/
 .idea/
-.agent/
-.agents/
-.gemini/
-.claude/
-.cursor/
-AGENTS.md
-CLAUDE.md
-GEMINI.md
 .DS_Store
 Thumbs.db
 *.tmp

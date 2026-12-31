@@ -742,7 +742,32 @@ def _run_main():
             try:
                 window.show()
                 window.restore()
-                window.maximize()
+            except Exception:
+                pass
+            # Ensure WinForms Form becomes visible & shown in taskbar even if launched with --background (hidden=True)
+            try:
+                form = getattr(window, "native", None)
+                if form is not None and not getattr(form, "IsDisposed", False):
+                    from System import Action
+                    from System.Windows.Forms import FormWindowState
+
+                    def _winforms_show():
+                        try:
+                            form.ShowInTaskbar = True
+                            form.Visible = True
+                            form.Show()
+                            if form.WindowState == FormWindowState.Minimized:
+                                form.WindowState = FormWindowState.Normal
+                            form.TopMost = True
+                            form.Activate()
+                            form.TopMost = False
+                        except Exception:
+                            pass
+
+                    if getattr(form, "InvokeRequired", False):
+                        form.Invoke(Action(_winforms_show))
+                    else:
+                        _winforms_show()
             except Exception:
                 pass
             try:
@@ -758,8 +783,13 @@ def _run_main():
                     user32.GetWindowThreadProcessId(h, ctypes.byref(pid))
                     if pid.value == my_pid:
                         cls_buf = ctypes.create_unicode_buffer(256)
+                        title_buf = ctypes.create_unicode_buffer(256)
                         user32.GetClassNameW(h, cls_buf, 256)
-                        if not cls_buf.value.startswith("SavitarTray_"):
+                        user32.GetWindowTextW(h, title_buf, 256)
+                        if (
+                            not cls_buf.value.startswith("SavitarTray_")
+                            and "Savitar" in title_buf.value
+                        ):
                             target_hwnd = h
                             return False
                     return True
@@ -803,6 +833,11 @@ def _run_main():
     def on_exit():
         nonlocal is_quitting
         is_quitting = True
+        try:
+            if _app_instance:
+                _app_instance.state.download_manager.stop_all_processes()
+        except Exception:
+            pass
         try:
             single_instance.release()
         except Exception:
@@ -860,7 +895,8 @@ def _run_main():
             headers={"Content-Type": "application/json"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=45) as resp:
+            # The first extraction after a start can take well over 40 seconds
+            with urllib.request.urlopen(req, timeout=150) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
         except Exception as exc:
             if tray_icon:

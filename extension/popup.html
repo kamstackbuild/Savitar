@@ -21,35 +21,24 @@
 
     <!-- Main Content -->
     <main class="content">
-      <!-- Active Video Card -->
-      <section id="media-section" class="card media-card hidden">
-        <div class="card-label">Detected On This Page</div>
-        <div class="media-body">
-          <img id="media-thumb" class="media-thumb" src="" alt="Thumbnail">
-          <div class="media-info">
-            <h4 id="media-title" class="media-title">Loading video...</h4>
-            <div class="media-meta">
-              <span id="media-domain">YouTube</span>
-              <span id="media-duration" class="meta-tag">--:--</span>
-            </div>
-          </div>
+      <!-- Every video found on this page -->
+      <section id="media-section" class="card" aria-label="Videos on this page">
+        <div class="section-head">
+          <h2 class="section-title">Videos on this page</h2>
+          <span id="media-count" class="section-count hidden"></span>
         </div>
-        <div class="media-actions">
-          <button id="btn-download-best" class="btn btn-primary">
-            <span>⬇ Download in Savitar</span>
-          </button>
-        </div>
+        <ul id="media-list" class="media-list hidden"></ul>
+        <p id="media-message" class="media-message" role="status">Looking for videos…</p>
       </section>
 
-      <!-- Offline / No Video Fallback -->
-      <section id="fallback-section" class="card fallback-card">
-        <div id="fallback-message" class="fallback-text">
-          Checking current tab for downloadable video streams...
-        </div>
+      <!-- Paste a link -->
+      <section class="card">
+        <label class="section-title" for="manual-url-input">Download a link</label>
         <div class="quick-input-group">
-          <input type="text" id="manual-url-input" class="input-text" placeholder="Paste video link here...">
-          <button id="btn-manual-download" class="btn btn-secondary">Download</button>
+          <input type="text" id="manual-url-input" class="input-text" placeholder="https://…" spellcheck="false">
+          <button id="btn-manual-download" class="btn btn-secondary" type="button">Download</button>
         </div>
+        <p id="manual-message" class="media-message hidden" role="status"></p>
       </section>
 
       <!-- Preferences -->
@@ -61,18 +50,40 @@
             <span class="slider"></span>
           </label>
         </div>
+        <div class="options-divider"></div>
+        <div class="toggle-row">
+          <span>Mini mode (compact icon bar)</span>
+          <label class="switch">
+            <input type="checkbox" id="toggle-mini-mode">
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div id="site-bar-controls" class="site-controls hidden">
+          <div class="options-divider"></div>
+          <div class="toggle-row">
+            <span id="hide-site-label">Hide bar on this site</span>
+            <label class="switch">
+              <input type="checkbox" id="toggle-hide-site">
+              <span class="slider"></span>
+            </label>
+          </div>
+          <button id="btn-show-bar" class="btn btn-secondary btn-show-bar" type="button">
+            <span>Show the bar on this page again</span>
+          </button>
+        </div>
       </section>
     </main>
 
     <!-- Footer -->
     <footer class="footer">
       <button id="btn-open-app" class="btn-text">
-        <span>↗ Focus Savitar App</span>
+        <span>Show Savitar window</span>
       </button>
       <span id="port-label" class="port-text">Port: --</span>
     </footer>
   </div>
 
+  <script src="shared.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

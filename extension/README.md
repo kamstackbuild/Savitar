@@ -19,8 +19,11 @@ The official companion extension for **Savitar Desktop**. It sniffs video stream
 
 ## ✨ Features
 
-- **Floating Video Grabber**: Hover over any video on YouTube or supported social media to see the floating `⚡ Download this video ▼` badge.
-- **Instant Stream Ladder**: Pick 4K, 1080p, 720p, 480p, 360p, or high-bitrate MP3 audio.
+- **Floating Video Grabber**: A `⚡ Download this video ▼` badge appears on videos across the web, not only on YouTube and social media. Players inside embeds and web components are covered too.
+- **Real Qualities Only**: The menu lists the qualities the video actually has, with file sizes when they can be worked out, plus MP3 audio.
+- **Any Other Page**: When no video file can be detected, Savitar Desktop's own extractor is asked about the page.
 - **Right-Click Context Menu**: Right-click on any video link or video player and choose *Download with Savitar*.
-- **Toolbar Popup**: One-click detection and download for the active tab.
+- **Toolbar Popup**: Lists every video found on the page, each with its own quality choice, and accepts a pasted link.
+- **Starts the App for You**: If Savitar Desktop is closed, the extension opens it and sends the full request once it is ready.
+- **Not Supported**: DRM-protected videos, adult sites, and live streams that are still running.
 - **100% Private & Local**: Communicates exclusively with your local Savitar Desktop app on `127.0.0.1`. No third-party servers, tracking, or accounts.

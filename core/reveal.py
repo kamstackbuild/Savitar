@@ -22,6 +22,11 @@ IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
 
 
+def in_temp_store(path: str) -> bool:
+    """True for the unfinished files of a download, which the user never gets to see."""
+    return "temp_downloads" in path.lower() or ".savitar_temp" in path.lower()
+
+
 def _spawn(argv: list[str]) -> None:
     # Explorer/Finder detach immediately
     subprocess.Popen(argv)
@@ -104,7 +109,7 @@ def reveal(file_path: str = "", fallback_dir: str = "") -> tuple[bool, str]:
 
         if clean_file:
             parent = os.path.dirname(clean_file)
-            if parent and os.path.isdir(parent) and "temp_downloads" not in parent.lower():
+            if parent and os.path.isdir(parent) and not in_temp_store(parent):
                 _open_folder(parent)
                 return True, parent
 

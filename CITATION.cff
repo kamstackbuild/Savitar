@@ -8,8 +8,8 @@ authors:
 repository-code: "https://github.com/kamstackbuild/Savitar"
 url: "https://github.com/kamstackbuild/Savitar/releases/latest"
 license: MIT
-version: "1.0.0"
-date-released: "2026-09-18"
+version: "1.1.1"
+date-released: "2026-12-31"
 keywords:
   - video-downloader
   - youtube-downloader
