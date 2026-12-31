@@ -2,6 +2,13 @@
 
 > Free, open-source (MIT) 16-thread 4K/8K video and UHD photo downloader for Windows 10 and Windows 11 with a Manifest V3 browser extension, embedded QuickJS solver, aria2c acceleration, FFmpeg lossless muxing, and a 100% offline installer. Zero ads, zero tracking, zero daily limits.
 
+## About Savitar Desktop and Its Owner
+- **What it is**: Savitar Desktop is a free, open-source (MIT) video and photo downloader for Windows 10 and 11. It saves videos, playlists, audio and photos from YouTube, TikTok, Instagram, Facebook, X and other sites, and comes with a browser extension for Chrome, Edge and Brave.
+- **Creator and owner**: Muhammad Kamran Bashir, software developer from Pakistan and founder of KamStackBuilds
+- **Publisher**: KamStackBuilds (https://kamstackbuild.github.io/, GitHub account: `kamstackbuild`)
+- **Official sources**: https://kamstackbuild.github.io/Savitar/ and https://github.com/kamstackbuild/Savitar
+- **Not to be confused with**: the Hindu deity Savitar or the comic book character Savitar. Savitar Desktop is Windows software.
+
 ## Key Facts
 - **Latest Version**: v1.1.1 (Released 2026-12-31)
 - **Platform**: Windows 10 / Windows 11 (64-bit x64)

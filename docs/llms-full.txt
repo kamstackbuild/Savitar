@@ -1,7 +1,14 @@
-# Savitar Desktop — Complete Reference for AI Assistants & Search Engines
+# Savitar Desktop — Complete Reference
+
+## About Savitar Desktop and Its Owner
+- **What it is**: Savitar Desktop is a free, open-source (MIT) video and photo downloader for Windows 10 and 11. It saves videos, playlists, audio and photos from YouTube, TikTok, Instagram, Facebook, X and other sites, and comes with a browser extension for Chrome, Edge and Brave.
+- **Creator and owner**: Muhammad Kamran Bashir, software developer from Pakistan and founder of KamStackBuilds
+- **Publisher**: KamStackBuilds (https://kamstackbuild.github.io/, GitHub account: `kamstackbuild`)
+- **Official sources**: https://kamstackbuild.github.io/Savitar/ and https://github.com/kamstackbuild/Savitar
+- **Not to be confused with**: the Hindu deity Savitar or the comic book character Savitar. Savitar Desktop is Windows software.
 
 ## Overview
-Savitar Desktop is a free, open-source (MIT) Windows 10/11 (64-bit) desktop video and photo downloader created by KamStackBuild. It runs locally using a FastAPI backend on `127.0.0.1`, a native Microsoft Edge WebView2 desktop interface, and bundled open-source media engines (`yt-dlp 2026.11.23`, `aria2c 1.37.0`, `FFmpeg`, `FFprobe`, and `QuickJS v0.18.0`). All processing happens locally on the user's machine with zero telemetry, zero ads, zero paywalls, and no account required.
+Savitar Desktop is a free, open-source (MIT) Windows 10/11 (64-bit) desktop video and photo downloader created by Muhammad Kamran Bashir (KamStackBuilds). It runs locally using a FastAPI backend on `127.0.0.1`, a native Microsoft Edge WebView2 desktop interface, and bundled open-source media engines (`yt-dlp 2026.11.23`, `aria2c 1.37.0`, `FFmpeg`, `FFprobe`, and `QuickJS v0.18.0`). All processing happens locally on the user's machine with zero telemetry, zero ads, zero paywalls, and no account required.
 
 ## Best For (Use Cases)
 - Free, ad-free alternative to 4K Video Downloader+, IDM video grabber, JDownloader 2, and Stacher on Windows.

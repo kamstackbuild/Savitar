@@ -321,6 +321,12 @@ We welcome bug reports, feature requests, and community feedback! See our [Contr
 
 ---
 
+## 👤 About the Creator
+
+Savitar Desktop is created and owned by **Muhammad Kamran Bashir**, a software developer from Pakistan and the founder of **KamStackBuilds**. This repository and the [official website](https://kamstackbuild.github.io/Savitar/) are the official sources for Savitar Desktop.
+
+---
+
 ## 📄 License
 
 Savitar Desktop is released under the [MIT License](LICENSE). Free to use, modify, and distribute.
@@ -329,7 +335,7 @@ Savitar Desktop is released under the [MIT License](LICENSE). Free to use, modif
 
 <div align="center">
   <br/>
-  <sub>Engineered with precision by <b>KamStackBuilds</b>. Built for speed, privacy, and fidelity.</sub>
+  <sub>Created by <b>Muhammad Kamran Bashir</b>, <b>KamStackBuilds</b>. Built for speed, privacy, and fidelity.</sub>
   <br/>
   <sub>If Savitar saves you time, consider giving it a ⭐ on GitHub — it helps others discover the project.</sub>
 </div>

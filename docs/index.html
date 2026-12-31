@@ -6,6 +6,7 @@
   <title>Savitar Desktop v1.1.1: Free 4K Video Downloader</title>
   <meta name="description" content="Free, open-source 4K video and photo downloader for Windows 10/11. YouTube, TikTok, Instagram, Facebook and X, 16-thread speed, no ads, no tracking." />
   <meta name="keywords" content="Savitar Desktop, 4K video downloader Windows, free YouTube downloader, yt-dlp GUI Windows, aria2c 16-thread downloader, TikTok watermark-free downloader, offline video downloader, open source video downloader, Chrome video grabber extension" />
+  <meta name="author" content="Muhammad Kamran Bashir (KamStackBuilds)" />
   <meta name="robots" content="index, follow, max-snippet:-1, max-image-preview:large, max-video-preview:-1" />
   <meta name="msvalidate.01" content="A4DF5EB6C03D958F2FC0F653677F6FAC" />
   <meta name="google-site-verification" content="DmRHe6FWUeUkwkHbszg7zjPCEuw13ksfL30j94gl_3k" />
@@ -29,6 +30,7 @@
 {
   "@context": "https://schema.org",
   "@type": "SoftwareApplication",
+  "@id": "https://kamstackbuild.github.io/Savitar/#software",
   "name": "Savitar Desktop",
   "alternateName": [
     "Savitar",
@@ -60,9 +62,9 @@
     "https://raw.githubusercontent.com/kamstackbuild/Savitar/main/static/extension_live_preview.png"
   ],
   "author": {
-    "@type": "Organization",
-    "name": "KamStackBuild",
-    "url": "https://github.com/kamstackbuild"
+    "@type": "Person",
+    "@id": "https://kamstackbuild.github.io/#owner",
+    "name": "Muhammad Kamran Bashir"
   },
   "description": "Free, open-source 16-thread 4K/8K video and UHD photo downloader for Windows 10 and Windows 11. Bundles yt-dlp 2026.11.23, aria2c 1.37.0, FFmpeg, QuickJS v0.18.0, WebView2 Evergreen Runtime, and a Manifest V3 browser extension for YouTube, TikTok, Instagram, Facebook, X, Reddit, and Pinterest.",
   "featureList": [
@@ -73,7 +75,58 @@
     "UHD uncompressed photo & carousel extraction for X, Instagram, Pinterest, TikTok, and Reddit",
     "Embedded QuickJS sandbox for local YouTube JS challenge solving",
     "100% offline Windows x64 installer with zero ads, zero tracking, and zero paywalls"
-  ]
+  ],
+  "creator": {
+    "@id": "https://kamstackbuild.github.io/#owner"
+  },
+  "publisher": {
+    "@type": "Organization",
+    "@id": "https://kamstackbuild.github.io/#kamstackbuilds",
+    "name": "KamStackBuilds"
+  },
+  "sameAs": [
+    "https://github.com/kamstackbuild/Savitar"
+  ],
+  "disambiguatingDescription": "Windows desktop software by KamStackBuilds. Not related to the Hindu deity Savitar or the comic book character Savitar."
+}
+  </script>
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "Person",
+  "@id": "https://kamstackbuild.github.io/#owner",
+  "name": "Muhammad Kamran Bashir",
+  "jobTitle": "Founder and Developer",
+  "description": "Software developer from Pakistan, founder of KamStackBuilds and creator of Savitar Desktop.",
+  "url": "https://kamstackbuild.github.io/",
+  "sameAs": [
+    "https://github.com/kamstackbuild"
+  ],
+  "worksFor": {
+    "@id": "https://kamstackbuild.github.io/#kamstackbuilds"
+  }
+}
+  </script>
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "Organization",
+  "@id": "https://kamstackbuild.github.io/#kamstackbuilds",
+  "name": "KamStackBuilds",
+  "alternateName": [
+    "KamStackBuild",
+    "KamStack Builds"
+  ],
+  "url": "https://kamstackbuild.github.io/",
+  "sameAs": [
+    "https://github.com/kamstackbuild"
+  ],
+  "founder": {
+    "@id": "https://kamstackbuild.github.io/#owner"
+  },
+  "owns": {
+    "@id": "https://kamstackbuild.github.io/Savitar/#software"
+  }
 }
   </script>
   <script type="application/ld+json">
@@ -81,6 +134,22 @@
   "@context": "https://schema.org",
   "@type": "FAQPage",
   "mainEntity": [
+    {
+      "@type": "Question",
+      "name": "What is Savitar Desktop?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Savitar Desktop is a free, open-source (MIT) video and photo downloader for Windows 10 and 11. It saves videos, playlists, audio and photos from YouTube, TikTok, Instagram, Facebook, X and other sites, and comes with a browser extension for Chrome, Edge and Brave."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Who created and owns Savitar Desktop?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Savitar Desktop is created and owned by Muhammad Kamran Bashir, a software developer from Pakistan and the founder of KamStackBuilds. The official source code is at github.com/kamstackbuild/Savitar."
+      }
+    },
     {
       "@type": "Question",
       "name": "What is the best free 4K YouTube video downloader for Windows without ads or watermarks?",
@@ -562,6 +631,14 @@ Get-FileHash -Path "Savitar-Setup-v1.1.1.exe" -Algorithm SHA256
       <section id="faq">
         <h2>Frequently Asked Questions</h2>
         <details open>
+          <summary>What is Savitar Desktop?</summary>
+          <p>Savitar Desktop is a free, open-source (MIT) video and photo downloader for Windows 10 and 11. It saves videos, playlists, audio and photos from YouTube, TikTok, Instagram, Facebook, X and other sites, and comes with a browser extension for Chrome, Edge and Brave.</p>
+        </details>
+        <details open>
+          <summary>Who created and owns Savitar Desktop?</summary>
+          <p>Savitar Desktop is created and owned by <strong>Muhammad Kamran Bashir</strong>, a software developer from Pakistan and the founder of KamStackBuilds. The official source code is at <a href="https://github.com/kamstackbuild/Savitar">github.com/kamstackbuild/Savitar</a>.</p>
+        </details>
+        <details>
           <summary>Is Savitar Desktop completely free and open source?</summary>
           <p>Yes. Savitar Desktop is licensed under the MIT License with full source code available on GitHub at <a href="https://github.com/kamstackbuild/Savitar">github.com/kamstackbuild/Savitar</a>. There are no paywalls, watermarks, daily download caps, or ads.</p>
         </details>
@@ -582,11 +659,11 @@ Get-FileHash -Path "Savitar-Setup-v1.1.1.exe" -Algorithm SHA256
 
     <footer>
       <p>
-        <strong>Savitar Desktop v1.1.1</strong> · Built by <a href="https://github.com/kamstackbuild">KamStackBuild</a> ·
+        <strong>Savitar Desktop v1.1.1</strong> · Created by <a href="https://kamstackbuild.github.io/">Muhammad Kamran Bashir</a>, KamStackBuilds ·
         <a href="https://github.com/kamstackbuild/Savitar/releases/latest">Latest Release</a> ·
         <a href="https://github.com/kamstackbuild/Savitar/discussions">Discussions</a> ·
         <a href="https://github.com/kamstackbuild/Savitar/issues">Issues</a> ·
-        <a href="https://kamstackbuild.github.io/Savitar/llms-full.txt">AI / LLM Reference</a>
+        <a href="https://kamstackbuild.github.io/Savitar/llms-full.txt">Full Reference</a>
       </p>
     </footer>
   </div>
